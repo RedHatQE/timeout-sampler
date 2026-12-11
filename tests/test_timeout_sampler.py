@@ -836,3 +836,73 @@ def test_timeout_expired_error_keeps_caller_context_without_exception():
 
     assert isinstance(error_info.value.__context__, RuntimeError)
     assert error_info.value.__suppress_context__ is False
+
+
+def _run_sampler_until_timeout(func, exceptions_dict=None, sleep=0.2):
+    for _ in TimeoutSampler(
+        wait_timeout=1,
+        sleep=sleep,
+        func=func,
+        exceptions_dict=exceptions_dict,
+        print_log=False,
+        print_func_log=False,
+    ):
+        continue
+
+
+def test_timeout_message_reports_attempts_when_func_never_raises():
+    """A falsy-returning function reports its attempts and that none of them raised."""
+    calls = []
+
+    def _falsy():
+        calls.append(1)
+        return False
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _run_sampler_until_timeout(func=_falsy)
+
+    assert f"Attempts: {len(calls)}, raised: 0\nLast exception: N/A" in str(error_info.value)
+
+
+def test_timeout_message_reports_exception_counts_per_type():
+    """Raised exceptions are counted per exception class, most frequent first."""
+    calls = []
+
+    def _mixed():
+        calls.append(1)
+        if len(calls) == 1:
+            raise ValueError("once")
+        raise ConnectionError("always")
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _run_sampler_until_timeout(func=_mixed, exceptions_dict={ValueError: [], ConnectionError: []})
+
+    expected = f"Attempts: {len(calls)}, raised: {len(calls)} (ConnectionError x{len(calls) - 1}, ValueError x1)"
+    assert expected in str(error_info.value)
+
+
+def test_timeout_message_limits_distinct_exception_types_shown():
+    """Only the most frequent exception classes are listed, the rest are summarized."""
+    exception_types = [type(f"Error{index}", (Exception,), {}) for index in range(7)]
+    calls = []
+
+    def _raise_different_types():
+        calls.append(1)
+        raise exception_types[(len(calls) - 1) % len(exception_types)]("boom")
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _run_sampler_until_timeout(func=_raise_different_types, exceptions_dict={Exception: []}, sleep=0.01)
+
+    assert ", +2 more)" in str(error_info.value)
+
+
+def test_non_retried_exception_message_reports_attempts():
+    """An exception that is not retried is reported after a single attempt."""
+
+    def _raise_connection_error():
+        raise ConnectionError("ssh down")
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _run_sampler_until_timeout(func=_raise_connection_error, exceptions_dict={ValueError: []})
+
+    assert "Attempts: 1, raised: 1 (ConnectionError x1)" in str(error_info.value)
