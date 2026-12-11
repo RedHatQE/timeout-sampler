@@ -787,13 +787,13 @@ class TestSensitiveKeyRedaction:
 
 
 @pytest.mark.parametrize(
-    "exceptions_dict, expected_cause_type",
+    "exceptions_dict",
     [
-        pytest.param({ConnectionError: []}, ConnectionError, id="test_cause_after_timeout_with_retried_exception"),
-        pytest.param({ValueError: []}, ConnectionError, id="test_cause_on_non_retried_exception"),
+        pytest.param({ConnectionError: []}, id="test_cause_after_timeout_with_retried_exception"),
+        pytest.param({ValueError: []}, id="test_cause_on_non_retried_exception"),
     ],
 )
-def test_timeout_expired_error_chains_last_exception(exceptions_dict, expected_cause_type):
+def test_timeout_expired_error_chains_last_exception(exceptions_dict):
     def _sampler():
         for _ in TimeoutSampler(
             wait_timeout=1,
@@ -807,7 +807,7 @@ def test_timeout_expired_error_chains_last_exception(exceptions_dict, expected_c
     with pytest.raises(TimeoutExpiredError) as error_info:
         _sampler()
 
-    assert isinstance(error_info.value.__cause__, expected_cause_type)
+    assert isinstance(error_info.value.__cause__, ConnectionError)
     assert error_info.value.__cause__ is error_info.value.last_exp
     assert error_info.value.__cause__.__traceback__ is not None
 
@@ -821,3 +821,18 @@ def test_timeout_expired_error_has_no_cause_without_exception():
         _sampler()
 
     assert error_info.value.__cause__ is None
+
+
+def test_timeout_expired_error_keeps_caller_context_without_exception():
+    def _sampler():
+        for _ in TimeoutSampler(wait_timeout=1, sleep=0.2, func=lambda: False, print_log=False):
+            continue
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        try:
+            raise RuntimeError("caller was handling this")
+        except RuntimeError:
+            _sampler()
+
+    assert isinstance(error_info.value.__context__, RuntimeError)
+    assert error_info.value.__suppress_context__ is False
