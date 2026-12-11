@@ -139,6 +139,12 @@ def wait_for_ssh(host):
 # The label is log_context when set, otherwise "Function: module.function"
 # (same Function: marker as the waiting log). Retried exceptions are not logged.
 
+# The TimeoutExpiredError message includes how many times func was called and how many of
+# those raised, grouped by exception class (most frequent first, at most 5 classes shown):
+#   Attempts: 58, raised: 57 (AttributeError x57)
+#   Last exception: AttributeError: 'NoneType' object has no attribute 'installplan'.
+# When func only returned falsy values: "Attempts: 58, raised: 0" and "Last exception: N/A".
+
 # Use log_context for a custom outcome label instead of Function: module.function.
 for sample in TimeoutSampler(
     wait_timeout=60,
