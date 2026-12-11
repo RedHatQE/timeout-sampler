@@ -328,7 +328,7 @@ class TimeoutSampler:
                         self._get_exception_log(exp=last_exp),
                         last_exp=last_exp,
                         elapsed_time=elapsed_time,
-                    )
+                    ) from last_exp
 
                 time.sleep(self.sleep)
                 elapsed_time = None
@@ -347,7 +347,7 @@ class TimeoutSampler:
             self._get_exception_log(exp=last_exp),
             last_exp=last_exp,
             elapsed_time=timeout_elapsed,
-        )
+        ) from last_exp
 
     @staticmethod
     def _is_exception_matched(exp: Exception, exception_filters: list[ExceptionFilter]) -> bool:
