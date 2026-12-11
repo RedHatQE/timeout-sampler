@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import weakref
 from typing import NoReturn
 from unittest.mock import MagicMock
 
@@ -930,3 +931,38 @@ def test_timeout_expired_error_keeps_caller_context_after_earlier_exception():
     assert error_info.value.__cause__ is None
     assert isinstance(error_info.value.__context__, RuntimeError)
     assert error_info.value.__suppress_context__ is False
+
+
+def test_sampler_does_not_keep_previous_result_alive_while_retrying():
+    """A result that the caller discarded must not be held by the sampler while later calls raise."""
+
+    class _Result:
+        pass
+
+    first_result_refs = []
+    leaked = []
+
+    def _return_once_then_raise():
+        if not first_result_refs:
+            result = _Result()
+            first_result_refs.append(weakref.ref(result))
+            return result
+        if first_result_refs[0]() is not None:
+            leaked.append(True)
+        raise ConnectionError("later call fails")
+
+    def _sampler():
+        for sample in TimeoutSampler(
+            wait_timeout=1,
+            sleep=0.05,
+            func=_return_once_then_raise,
+            exceptions_dict={ConnectionError: []},
+            print_log=False,
+        ):
+            del sample
+
+    with pytest.raises(TimeoutExpiredError):
+        _sampler()
+
+    assert first_result_refs[0]() is None
+    assert leaked == []
