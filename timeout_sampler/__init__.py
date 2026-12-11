@@ -25,6 +25,18 @@ def _elapsed_time_log(elapsed_time: float) -> str:
 
 
 class TimeoutExpiredError(Exception):
+    """
+    Raised when a wait times out, or when `func` raises an exception that is not ignored.
+
+    Attributes:
+        value (str): Message body (wait timeout, function info and last exception).
+        last_exp (Exception | None): Last exception raised by `func`, if any.
+        elapsed_time (float | None): Seconds elapsed when the error was raised.
+        attempts (int): Number of times `func` was called. 0 when the error was built without this information.
+        exception_counts (dict[str, int]): Number of calls that raised, per exception class name (the short
+            class name, so same-named classes from different modules are counted together).
+    """
+
     def __init__(
         self,
         value: str,
@@ -107,6 +119,7 @@ class TimeoutSampler:
             callables (invoked with the exception, returning True to ignore/retry). An empty list ignores
             all instances of that exception. See the format example above.
         print_log (bool): Log the startup waiting line and a final outcome line (succeeded / failed / timed out).
+            On timeout, an additional INFO line summarizes the attempts and raised exceptions.
         print_func_log (bool): Add function call info to the startup waiting log
         print_func_args (bool): Include function arguments in log when print_func_log is True
         sensitive_keys (frozenset[str] | set[str] | None): Additional keys to redact from logged kwargs (case-insensitive exact match).
@@ -361,9 +374,10 @@ class TimeoutSampler:
         timeout_elapsed = self.wait_timeout - timeout_watch.remaining_time()
         if self.print_log:
             LOGGER.error(self._outcome_log(elapsed_time=timeout_elapsed, outcome="timed out", last_exp=last_exp))
-            LOGGER.error(
-                f"{self._log_label()} {self._get_attempts_log(attempts=attempts, exception_counts=exception_counts)}"
-            )
+            if attempts:
+                LOGGER.info(
+                    f"{self._log_label()} {self._get_attempts_log(attempts=attempts, exception_counts=exception_counts)}"
+                )
         timeout_error = TimeoutExpiredError(
             value=self._get_exception_log(exp=last_exp),
             last_exp=last_exp,
@@ -441,12 +455,10 @@ class TimeoutSampler:
             exception_counts (Counter[str]): Number of raised exceptions per exception class name
 
         Returns:
-            str: Summary such as ``attempts: 58, raised: 57 (AttributeError x57)``, or an empty string
-                when no attempt was made
+            str: Summary such as ``attempts: 58, raised: 57 (AttributeError x57)``. At most
+                ``_MAX_EXCEPTION_COUNTS_SHOWN`` exception classes are listed, most frequent first,
+                followed by ``, +N more`` for the rest.
         """
-        if not attempts:
-            return ""
-
         log = f"attempts: {attempts}, raised: {exception_counts.total()}"
         if exception_counts:
             most_common = exception_counts.most_common()
@@ -509,7 +521,8 @@ def retry(
         wait_timeout (int): Time in seconds to wait for func to return a value equating to True
         sleep (int): Time in seconds between calls to func
         exceptions_dict (dict): Exception handling definition
-        print_log (bool): Log the startup waiting line and a final outcome line
+        print_log (bool): Log the startup waiting line and a final outcome line. On timeout, an additional
+            INFO line summarizes the attempts and raised exceptions.
         print_func_log (bool): Add function call info to the startup waiting log
         print_func_args (bool): Include function arguments in log
         sensitive_keys (frozenset[str] | set[str] | None): Additional keys to redact from logged kwargs (case-insensitive exact match).
