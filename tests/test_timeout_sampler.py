@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import weakref
 from typing import NoReturn
 from unittest.mock import MagicMock
 
@@ -836,3 +837,132 @@ def test_timeout_expired_error_keeps_caller_context_without_exception():
 
     assert isinstance(error_info.value.__context__, RuntimeError)
     assert error_info.value.__suppress_context__ is False
+
+
+def _raise_once_then_return_falsy():
+    """Build a function that raises ConnectionError on its first call and returns False afterwards."""
+    calls = []
+
+    def _func():
+        calls.append(1)
+        if len(calls) == 1:
+            raise ConnectionError("early fail")
+        return False
+
+    return _func
+
+
+@pytest.mark.parametrize(
+    "first_call_raises, expect_cause",
+    [
+        pytest.param(True, False, id="test_early_exception_then_falsy_has_no_cause"),
+        pytest.param(False, True, id="test_falsy_then_final_exception_is_the_cause"),
+    ],
+)
+def test_timeout_expired_error_cause_follows_final_attempt(first_call_raises, expect_cause):
+    """Only an exception raised by the final attempt is chained as the cause of the timeout."""
+    calls = []
+
+    def _func():
+        calls.append(1)
+        # Either the first call raises and every later call returns, or the other way round.
+        if (len(calls) == 1) == first_call_raises:
+            raise ConnectionError("boom")
+        return False
+
+    def _sampler():
+        for _ in TimeoutSampler(
+            wait_timeout=1,
+            sleep=0.05,
+            func=_func,
+            exceptions_dict={ConnectionError: []},
+            print_log=False,
+        ):
+            continue
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _sampler()
+
+    assert isinstance(error_info.value.last_exp, ConnectionError)
+    assert "boom" in str(error_info.value)
+    if expect_cause:
+        assert error_info.value.__cause__ is error_info.value.last_exp
+    else:
+        assert error_info.value.__cause__ is None
+        assert error_info.value.__context__ is None
+
+
+def test_retry_decorator_does_not_chain_stale_exception():
+    """The `retry` decorator goes through the same path and also ignores an exception from an earlier attempt."""
+
+    @retry(wait_timeout=1, sleep=0.05, exceptions_dict={ConnectionError: []}, print_log=False)
+    def _decorated():
+        return _flaky()
+
+    _flaky = _raise_once_then_return_falsy()
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _decorated()
+
+    assert error_info.value.__cause__ is None
+    assert isinstance(error_info.value.last_exp, ConnectionError)
+
+
+def test_timeout_expired_error_keeps_caller_context_after_earlier_exception():
+    """A stale retried exception is not chained, and the exception the caller is handling is still shown."""
+    flaky = _raise_once_then_return_falsy()
+
+    def _sampler_inside_except():
+        try:
+            raise RuntimeError("caller was handling this")
+        except RuntimeError:
+            for _ in TimeoutSampler(
+                wait_timeout=1,
+                sleep=0.05,
+                func=flaky,
+                exceptions_dict={ConnectionError: []},
+                print_log=False,
+            ):
+                continue
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _sampler_inside_except()
+
+    assert error_info.value.__cause__ is None
+    assert isinstance(error_info.value.__context__, RuntimeError)
+    assert error_info.value.__suppress_context__ is False
+
+
+def test_sampler_does_not_keep_previous_result_alive_while_retrying():
+    """A result that the caller discarded must not be held by the sampler while later calls raise."""
+
+    class _Result:
+        pass
+
+    first_result_refs = []
+    leaked = []
+
+    def _return_once_then_raise():
+        if not first_result_refs:
+            result = _Result()
+            first_result_refs.append(weakref.ref(result))
+            return result
+        if first_result_refs[0]() is not None:
+            leaked.append(True)
+        raise ConnectionError("later call fails")
+
+    def _sampler():
+        for sample in TimeoutSampler(
+            wait_timeout=1,
+            sleep=0.05,
+            func=_return_once_then_raise,
+            exceptions_dict={ConnectionError: []},
+            print_log=False,
+        ):
+            del sample
+
+    with pytest.raises(TimeoutExpiredError):
+        _sampler()
+
+    assert first_result_refs[0]() is None
+    assert leaked == []

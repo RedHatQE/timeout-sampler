@@ -139,6 +139,12 @@ def wait_for_ssh(host):
 # The label is log_context when set, otherwise "Function: module.function"
 # (same Function: marker as the waiting log). Retried exceptions are not logged.
 
+# TimeoutExpiredError is chained (`__cause__`) to the exception raised by the final attempt,
+# so the original exception and its traceback are shown in the failure output.
+# If the final attempt returned normally (for example a falsy value after an earlier retried
+# exception), there is no `__cause__`; the earlier exception is still available as `last_exp`,
+# and the message and the `[last exception: ...]` log line still name it.
+
 # Use log_context for a custom outcome label instead of Function: module.function.
 for sample in TimeoutSampler(
     wait_timeout=60,

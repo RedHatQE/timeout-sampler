@@ -295,7 +295,11 @@ class TimeoutSampler:
             any: Return value from `func`
 
         Raises:
-            TimeoutExpiredError: if `func` takes longer than `wait_timeout` seconds to return a value
+            TimeoutExpiredError: if `func` takes longer than `wait_timeout` seconds to return a value,
+                or `func` raises an exception that is not ignored by `exceptions_dict`.
+                The error is chained (`__cause__`) to the exception raised by the final attempt, if any.
+                If the final attempt returned normally, there is no `__cause__`; the last exception seen
+                on an earlier attempt is still available as `last_exp` and in the message.
         """
         timeout_watch = TimeoutWatch(timeout=self.wait_timeout)
         if self.print_log:
@@ -311,16 +315,24 @@ class TimeoutSampler:
             LOGGER.info(log)
 
         last_exp = None
+        # Exception raised by the most recent attempt; cleared when an attempt returns normally,
+        # so that only a failure from the final attempt is reported as the cause of the timeout.
+        last_attempt_exp: Exception | None = None
         elapsed_time = None
         while timeout_watch.remaining_time() > 0:
             try:
                 elapsed_time = self.wait_timeout - timeout_watch.remaining_time()
-                yield self.func(*self.func_args, **self.func_kwargs)
+                sample = self.func(*self.func_args, **self.func_kwargs)
+                last_attempt_exp = None
+                yield sample
+                # Do not keep the previous result alive (also through a chained traceback) while retrying.
+                del sample
                 time.sleep(self.sleep)
                 elapsed_time = None
 
             except Exception as exp:  # noqa: BLE001
                 last_exp = exp
+                last_attempt_exp = exp
                 elapsed_time = self.wait_timeout - timeout_watch.remaining_time()
 
                 if not self._should_ignore_exception(exp=last_exp):
@@ -348,10 +360,10 @@ class TimeoutSampler:
             last_exp=last_exp,
             elapsed_time=timeout_elapsed,
         )
-        if last_exp is None:
+        if last_attempt_exp is None:
             # Plain raise: `from None` would suppress any context the caller is handling.
             raise timeout_error
-        raise timeout_error from last_exp
+        raise timeout_error from last_attempt_exp
 
     @staticmethod
     def _is_exception_matched(exp: Exception, exception_filters: list[ExceptionFilter]) -> bool:
