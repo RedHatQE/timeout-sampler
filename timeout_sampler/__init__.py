@@ -325,6 +325,8 @@ class TimeoutSampler:
                 sample = self.func(*self.func_args, **self.func_kwargs)
                 last_attempt_exp = None
                 yield sample
+                # Do not keep the previous result alive (also through a chained traceback) while retrying.
+                del sample
                 time.sleep(self.sleep)
                 elapsed_time = None
 
