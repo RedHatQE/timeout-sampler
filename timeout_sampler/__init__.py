@@ -5,7 +5,7 @@ import functools
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from simple_logger.logger import get_logger
@@ -25,11 +25,21 @@ def _elapsed_time_log(elapsed_time: float) -> str:
 
 
 class TimeoutExpiredError(Exception):
-    def __init__(self, value: str, last_exp: Exception | None = None, elapsed_time: float | None = None) -> None:
+    def __init__(
+        self,
+        value: str,
+        last_exp: Exception | None = None,
+        elapsed_time: float | None = None,
+        attempts: int = 0,
+        exception_counts: Mapping[str, int] | None = None,
+    ) -> None:
         super().__init__()
         self.value = value
         self.last_exp = last_exp
         self.elapsed_time = elapsed_time
+        # Number of times `func` was called, and how many of those calls raised, per exception class name.
+        self.attempts = attempts
+        self.exception_counts: dict[str, int] = dict(exception_counts or {})
 
     def __str__(self) -> str:
         msg = f"Timed Out: {self.value}."
@@ -331,9 +341,11 @@ class TimeoutSampler:
 
                 if not self._should_ignore_exception(exp=last_exp):
                     raise TimeoutExpiredError(
-                        self._get_exception_log(exp=last_exp, attempts=attempts, exception_counts=exception_counts),
+                        self._get_exception_log(exp=last_exp),
                         last_exp=last_exp,
                         elapsed_time=elapsed_time,
+                        attempts=attempts,
+                        exception_counts=exception_counts,
                     ) from last_exp
 
                 time.sleep(self.sleep)
@@ -349,10 +361,15 @@ class TimeoutSampler:
         timeout_elapsed = self.wait_timeout - timeout_watch.remaining_time()
         if self.print_log:
             LOGGER.error(self._outcome_log(elapsed_time=timeout_elapsed, outcome="timed out", last_exp=last_exp))
+            LOGGER.error(
+                f"{self._log_label()} {self._get_attempts_log(attempts=attempts, exception_counts=exception_counts)}"
+            )
         timeout_error = TimeoutExpiredError(
-            value=self._get_exception_log(exp=last_exp, attempts=attempts, exception_counts=exception_counts),
+            value=self._get_exception_log(exp=last_exp),
             last_exp=last_exp,
             elapsed_time=timeout_elapsed,
+            attempts=attempts,
+            exception_counts=exception_counts,
         )
         if last_exp is None:
             # Plain raise: `from None` would suppress any context the caller is handling.
@@ -424,13 +441,13 @@ class TimeoutSampler:
             exception_counts (Counter[str]): Number of raised exceptions per exception class name
 
         Returns:
-            str: Summary such as ``Attempts: 58, raised: 57 (AttributeError x57)``, or an empty string
+            str: Summary such as ``attempts: 58, raised: 57 (AttributeError x57)``, or an empty string
                 when no attempt was made
         """
         if not attempts:
             return ""
 
-        log = f"Attempts: {attempts}, raised: {exception_counts.total()}"
+        log = f"attempts: {attempts}, raised: {exception_counts.total()}"
         if exception_counts:
             most_common = exception_counts.most_common()
             shown = ", ".join(f"{name} x{count}" for name, count in most_common[: cls._MAX_EXCEPTION_COUNTS_SHOWN])
@@ -438,19 +455,12 @@ class TimeoutSampler:
             log += f" ({shown}{f', +{hidden} more' if hidden > 0 else ''})"
         return log
 
-    def _get_exception_log(
-        self,
-        exp: Exception | None = None,
-        attempts: int = 0,
-        exception_counts: Counter[str] | None = None,
-    ) -> str:
+    def _get_exception_log(self, exp: Exception | None = None) -> str:
         """
         Get exception log message
 
         Args:
             exp (any): Raised exception
-            attempts (int): Number of times `func` was called
-            exception_counts (Counter[str] | None): Number of raised exceptions per exception class name
 
         Returns:
             str: Log message for exception
@@ -461,11 +471,7 @@ class TimeoutSampler:
         if exp:
             last_exception_log += f": {exp}"
 
-        attempts_log = self._get_attempts_log(attempts=attempts, exception_counts=exception_counts or Counter())
-        attempts_line = f"{attempts_log}\n" if attempts_log else ""
-        return (
-            f"{self.wait_timeout}\n{self._func_log if self.print_func_log else ''}\n{attempts_line}{last_exception_log}"
-        )
+        return f"{self.wait_timeout}\n{self._func_log if self.print_func_log else ''}\n{last_exception_log}"
 
 
 class TimeoutWatch:
