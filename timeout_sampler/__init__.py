@@ -344,7 +344,7 @@ class TimeoutSampler:
         if self.print_log:
             LOGGER.error(self._outcome_log(elapsed_time=timeout_elapsed, outcome="timed out", last_exp=last_exp))
         timeout_error = TimeoutExpiredError(
-            self._get_exception_log(exp=last_exp),
+            value=self._get_exception_log(exp=last_exp),
             last_exp=last_exp,
             elapsed_time=timeout_elapsed,
         )

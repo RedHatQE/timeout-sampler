@@ -824,15 +824,15 @@ def test_timeout_expired_error_has_no_cause_without_exception():
 
 
 def test_timeout_expired_error_keeps_caller_context_without_exception():
-    def _sampler():
-        for _ in TimeoutSampler(wait_timeout=1, sleep=0.2, func=lambda: False, print_log=False):
-            continue
-
-    with pytest.raises(TimeoutExpiredError) as error_info:
+    def _sampler_inside_except():
         try:
             raise RuntimeError("caller was handling this")
         except RuntimeError:
-            _sampler()
+            for _ in TimeoutSampler(wait_timeout=1, sleep=0.2, func=lambda: False, print_log=False):
+                continue
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _sampler_inside_except()
 
     assert isinstance(error_info.value.__context__, RuntimeError)
     assert error_info.value.__suppress_context__ is False
