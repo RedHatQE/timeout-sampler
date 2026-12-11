@@ -836,3 +836,72 @@ def test_timeout_expired_error_keeps_caller_context_without_exception():
 
     assert isinstance(error_info.value.__context__, RuntimeError)
     assert error_info.value.__suppress_context__ is False
+
+
+def test_timeout_expired_error_has_no_cause_when_final_attempt_did_not_raise():
+    """An exception from an early, retried attempt must not be reported as the cause of the timeout."""
+    calls = []
+
+    def _flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise ConnectionError("early fail")
+        return False
+
+    def _sampler():
+        for _ in TimeoutSampler(
+            wait_timeout=1,
+            sleep=0.2,
+            func=_flaky,
+            exceptions_dict={ConnectionError: []},
+            print_log=False,
+        ):
+            continue
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _sampler()
+
+    assert error_info.value.__cause__ is None
+    assert isinstance(error_info.value.last_exp, ConnectionError)
+    assert "early fail" in str(error_info.value)
+
+
+def test_timeout_expired_error_chains_final_attempt_exception_after_earlier_success():
+    """An exception raised by the final attempt is the cause even if earlier attempts returned normally."""
+    calls = []
+
+    def _fails_after_first_call():
+        calls.append(1)
+        if len(calls) == 1:
+            return False
+        raise ConnectionError("late fail")
+
+    def _sampler():
+        for _ in TimeoutSampler(
+            wait_timeout=1,
+            sleep=0.2,
+            func=_fails_after_first_call,
+            exceptions_dict={ConnectionError: []},
+            print_log=False,
+        ):
+            continue
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _sampler()
+
+    assert isinstance(error_info.value.__cause__, ConnectionError)
+    assert error_info.value.__cause__ is error_info.value.last_exp
+
+
+def test_retry_decorator_chains_last_exception():
+    """The `retry` decorator goes through the same path and chains the exception from the final attempt."""
+
+    @retry(wait_timeout=1, sleep=0.2, exceptions_dict={ConnectionError: []}, print_log=False)
+    def _always_fails():
+        raise ConnectionError("ssh down")
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _always_fails()
+
+    assert isinstance(error_info.value.__cause__, ConnectionError)
+    assert error_info.value.__cause__ is error_info.value.last_exp
