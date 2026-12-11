@@ -328,7 +328,7 @@ class TimeoutSampler:
                         self._get_exception_log(exp=last_exp),
                         last_exp=last_exp,
                         elapsed_time=elapsed_time,
-                    )
+                    ) from last_exp
 
                 time.sleep(self.sleep)
                 elapsed_time = None
@@ -343,11 +343,15 @@ class TimeoutSampler:
         timeout_elapsed = self.wait_timeout - timeout_watch.remaining_time()
         if self.print_log:
             LOGGER.error(self._outcome_log(elapsed_time=timeout_elapsed, outcome="timed out", last_exp=last_exp))
-        raise TimeoutExpiredError(
-            self._get_exception_log(exp=last_exp),
+        timeout_error = TimeoutExpiredError(
+            value=self._get_exception_log(exp=last_exp),
             last_exp=last_exp,
             elapsed_time=timeout_elapsed,
         )
+        if last_exp is None:
+            # Plain raise: `from None` would suppress any context the caller is handling.
+            raise timeout_error
+        raise timeout_error from last_exp
 
     @staticmethod
     def _is_exception_matched(exp: Exception, exception_filters: list[ExceptionFilter]) -> bool:

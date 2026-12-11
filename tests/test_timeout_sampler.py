@@ -784,3 +784,55 @@ class TestSensitiveKeyRedaction:
                 print_log=False,
                 sensitive_keys=invalid_keys,
             )
+
+
+@pytest.mark.parametrize(
+    "exceptions_dict",
+    [
+        pytest.param({ConnectionError: []}, id="test_cause_after_timeout_with_retried_exception"),
+        pytest.param({ValueError: []}, id="test_cause_on_non_retried_exception"),
+    ],
+)
+def test_timeout_expired_error_chains_last_exception(exceptions_dict):
+    def _sampler():
+        for _ in TimeoutSampler(
+            wait_timeout=1,
+            sleep=0.1,
+            func=lambda: (_ for _ in ()).throw(ConnectionError("ssh down")),
+            exceptions_dict=exceptions_dict,
+            print_log=False,
+        ):
+            continue
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _sampler()
+
+    assert isinstance(error_info.value.__cause__, ConnectionError)
+    assert error_info.value.__cause__ is error_info.value.last_exp
+    assert error_info.value.__cause__.__traceback__ is not None
+
+
+def test_timeout_expired_error_has_no_cause_without_exception():
+    def _sampler():
+        for _ in TimeoutSampler(wait_timeout=1, sleep=0.2, func=lambda: False, print_log=False):
+            continue
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _sampler()
+
+    assert error_info.value.__cause__ is None
+
+
+def test_timeout_expired_error_keeps_caller_context_without_exception():
+    def _sampler_inside_except():
+        try:
+            raise RuntimeError("caller was handling this")
+        except RuntimeError:
+            for _ in TimeoutSampler(wait_timeout=1, sleep=0.2, func=lambda: False, print_log=False):
+                continue
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _sampler_inside_except()
+
+    assert isinstance(error_info.value.__context__, RuntimeError)
+    assert error_info.value.__suppress_context__ is False
