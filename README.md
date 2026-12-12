@@ -129,7 +129,8 @@ def wait_for_ssh(host):
     return check_ssh(host)  # raises ConnectionError while SSH is down
 
 
-# When print_log=True (default), each finished wait logs one outcome line:
+# When print_log=True (default), each finished wait logs one outcome line (a timeout also logs a
+# separate INFO summary line, see attempts / exception_counts below):
 #   {label} succeeded after 12.3 [0:00:12.300000].
 #   {label} failed after 3.1 [0:00:03.100000]. [last exception: ...]
 #   {label} timed out after 60.0 [0:01:00]. [last exception: ...]
@@ -138,6 +139,14 @@ def wait_for_ssh(host):
 # (omitted for timeouts caused by repeated falsy returns with no raise).
 # The label is log_context when set, otherwise "Function: module.function"
 # (same Function: marker as the waiting log). Retried exceptions are not logged.
+
+# TimeoutExpiredError carries how many times func was called (`attempts`) and how many of
+# those raised, per exception class name (`exception_counts`), e.g.
+# attempts=58, exception_counts={"AttributeError": 57}. With no exceptions: exception_counts={}.
+# The error message (str) is not affected. Exceptions are counted by class name only. When print_log=True,
+# one extra INFO line is logged on timeout (not on non-retried exceptions, and not when no attempt was made):
+#   {label} attempts: 58, raised: 57 (AttributeError x57)
+# (most frequent exception classes first, at most 5 classes shown, then ", +N more").
 
 # Use log_context for a custom outcome label instead of Function: module.function.
 for sample in TimeoutSampler(
