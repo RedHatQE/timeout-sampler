@@ -26,8 +26,8 @@ ignore_missing_imports = true
 [tool.hatch.build.targets.wheel]
 packages = [ "timeout_sampler" ]
 
-[tool.uv]
-dev-dependencies = [ "ipdb>=0.13.13", "ipython>=8.18.1" ]
+[dependency-groups]
+dev = [ "ipdb>=0.13.13", "ipython>=8.18.1" ]
 
 [project]
 name = "timeout-sampler"
