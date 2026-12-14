@@ -19,6 +19,10 @@ no_implicit_optional = true
 show_error_codes = true
 warn_unused_ignores = true
 
+[[tool.mypy.overrides]]
+module = ["simple_logger.*"]
+ignore_missing_imports = true
+
 [tool.hatch.build.targets.wheel]
 packages = [ "timeout_sampler" ]
 

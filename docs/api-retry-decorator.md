@@ -11,10 +11,13 @@ from timeout_sampler import retry
 ## Signature
 
 ```python
+P = ParamSpec("P")
+R = TypeVar("R")
+
 def retry(
-    wait_timeout: int,
-    sleep: int,
-    exceptions_dict: dict[type[Exception], list[str | Callable[[Exception], bool]]] | None = None,
+    wait_timeout: float,
+    sleep: float,
+    exceptions_dict: Mapping[type[Exception], Sequence[ExceptionFilter]] | None = None,
     print_log: bool = True,
     print_func_log: bool = True,
     print_func_args: bool = True,
@@ -22,21 +25,27 @@ def retry(
     log_context: str = "",
     log_file: str | os.PathLike[str] | None = None,
     logger: logging.Logger | None = None,
-) -> Callable
+) -> Callable[[Callable[P, R]], Callable[P, R]]
 ```
+
+## Static Typing (`mypy`)
+
+`@retry` is a typed decorator. It uses `ParamSpec` and `TypeVar` to preserve the decorated function's parameter and return types, so the decorated function keeps its original signature for type checkers. It is compatible with `mypy --disallow-untyped-decorators`.
+
+`timeout_sampler` ships a PEP 561 `py.typed` marker, so these types are available to type checkers without a stub package.
 
 ## Parameters
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `wait_timeout` | `int` | *(required)* | Maximum time in seconds to keep retrying the decorated function. |
-| `sleep` | `int` | *(required)* | Time in seconds to wait between each call to the decorated function. |
-| `exceptions_dict` | `dict[type[Exception], list[str \| Callable[[Exception], bool]]] \| None` | `None` | Exception filter map. Values can be substring strings or callables that receive the exception and return truthy to ignore. When `None`, defaults to `{Exception: []}` (all exceptions ignored). See [How Exception Matching Works](exception-matching-logic.html). |
+| `wait_timeout` | `float` | *(required)* | Maximum time in seconds to keep retrying the decorated function. |
+| `sleep` | `float` | *(required)* | Time in seconds to wait between each call to the decorated function. |
+| `exceptions_dict` | `Mapping[type[Exception], Sequence[ExceptionFilter]] \| None` | `None` | Exception filter map. Accepts `ExceptionsDict`, `dict[type[Exception], list[str]]`, or any mapping of exception classes to filter sequences. Values can be substring strings or callables that receive the exception and return truthy to ignore. When `None`, defaults to `{Exception: []}` (all exceptions ignored). See [How Exception Matching Works](exception-matching-logic.html). |
 | `print_log` | `bool` | `True` | When `True`, logs elapsed time and timeout configuration. See [Controlling Log Output](controlling-logging.html). |
 | `print_func_log` | `bool` | `True` | When `True`, includes function module and name in log output. |
 | `print_func_args` | `bool` | `True` | When `True` (and `print_func_log` is also `True`), includes function arguments and keyword arguments in log output. |
 | `sensitive_keys` | `frozenset[str] \| set[str] \| None` | `None` | Additional keys to redact from logged kwargs (case-insensitive exact match). Merged with the built-in default sensitive keys (`authorization`, `token`, `access_token`, `password`, `secret`, `api_key`, `apikey`). |
-| `log_context` | `str` | `""` | Outcome label for success, non-retried exception, or timeout. Retries are not logged. When empty, `Function: module.function` is used as the label (matching the waiting-log identity). |
+| `log_context` | `str` | `""` | Outcome label used in the final log line for success, non-retried exception, or timeout. When empty, the label defaults to `Function: module.function`. Retries are not logged. See [Controlling Log Output](controlling-logging.html). |
 | `log_file` | `str \| os.PathLike[str] \| None` | `None` | Write sampler logs to this file path in addition to console output. Accepts `str` or `pathlib.Path`. Empty or whitespace-only values raise `ValueError`; invalid types raise `TypeError`. |
 | `logger` | `logging.Logger \| None` | `None` | Route all sampler logs through a caller-provided `logging.Logger`. Stdlib loggers without a `.success()` method fall back to `.info()` for success outcomes. Values that are not `logging.Logger` instances raise `TypeError`. |
 

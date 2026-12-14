@@ -15,6 +15,8 @@ fcn_exclude_functions =
     LOGGER,
     pytest,
     warn,
+    ParamSpec,
+    TypeVar,
 
 enable-extensions =
     FCN,
