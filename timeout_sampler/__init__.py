@@ -214,15 +214,25 @@ def _dispatch_event(
                 ancestor_handler.handle(*ancestor_args)
         handled_by_file = True
     elif file_handler is not None and file_record.levelno >= file_handler.level:
-        stale_filters = [
-            f
-            for stale_handler in stale_ancestor_files
-            for f in list(stale_handler.filters)
-            if _DuplicateFilter is None or type(f) is not _DuplicateFilter
-        ]
-        replacement_record = _run_filters(record=file_record, filters=stale_filters) if stale_filters else file_record
-        if replacement_record is not None:
-            file_args = (replacement_record,)
+        if stale_ancestor_files:
+            for stale_handler in stale_ancestor_files:
+                if file_record.levelno < stale_handler.level:
+                    continue
+                stale_filters = [
+                    f
+                    for f in list(stale_handler.filters)
+                    if _DuplicateFilter is None or type(f) is not _DuplicateFilter
+                ]
+                candidate = (
+                    _run_filters(record=copy.copy(x=file_record), filters=stale_filters)
+                    if stale_filters
+                    else file_record
+                )
+                if candidate is not None:
+                    file_args = (candidate,)
+                    file_handler.handle(*file_args)
+        else:
+            file_args = (file_record,)
             file_handler.handle(*file_args)
         handled_by_file = True
 

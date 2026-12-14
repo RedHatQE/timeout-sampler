@@ -3162,3 +3162,59 @@ class TestLoggingSupport:
         assert "failed after" in content
         assert "*****" in content
         assert "rotsecret99" not in content
+
+    def test_rotated_ancestor_handlers_with_complementary_filters_both_write(self, tmp_path: Path) -> None:
+        # Finding 731e9b7c: after rotation, two stale ancestor handlers with complementary level
+        # filters must not veto each other — each record still reaches the replacement file via
+        # the handler whose filter admits it.
+        log_path = tmp_path / "rotate-comp.log"
+        rotated_path = tmp_path / "rotate-comp.log.1"
+        handler_below_error = logging.FileHandler(filename=log_path, mode="a", encoding="utf-8")
+        handler_below_error.addFilter(filter=lambda record: record.levelno < logging.ERROR)
+        handler_error_and_up = logging.FileHandler(filename=log_path, mode="a", encoding="utf-8")
+        handler_error_and_up.addFilter(filter=lambda record: record.levelno >= logging.ERROR)
+        root = logging.getLogger()
+        root.addHandler(hdlr=handler_below_error)
+        root.addHandler(hdlr=handler_error_and_up)
+        original_propagate = timeout_sampler.LOGGER.propagate
+        timeout_sampler.LOGGER.propagate = True
+
+        def fail() -> bool:
+            raise ValueError("boom")
+
+        try:
+            iterator = iter(
+                TimeoutSampler(
+                    wait_timeout=2,
+                    sleep=0,
+                    func=lambda: True,
+                    log_file=log_path,
+                    log_context="comp-ok",
+                )
+            )
+            assert next(iterator)  # Startup logged while both ancestor handlers are still active.
+            os.replace(src=log_path, dst=rotated_path)
+            iterator.close()  # SUCCESS is admitted only by the level-below-ERROR handler.
+
+            with pytest.raises(TimeoutExpiredError):
+                # ERROR failure is admitted only by the level-at-or-above-ERROR handler.
+                list(
+                    TimeoutSampler(
+                        wait_timeout=2,
+                        sleep=0,
+                        func=fail,
+                        exceptions_dict={},
+                        log_file=log_path,
+                        log_context="comp-fail",
+                    )
+                )
+        finally:
+            timeout_sampler.LOGGER.propagate = original_propagate
+            root.removeHandler(hdlr=handler_below_error)
+            root.removeHandler(hdlr=handler_error_and_up)
+            handler_below_error.close()
+            handler_error_and_up.close()
+
+        content = log_path.read_text(encoding="utf-8")
+        assert "comp-ok succeeded after" in content
+        assert "comp-fail failed after" in content
