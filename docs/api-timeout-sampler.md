@@ -11,14 +11,15 @@ from timeout_sampler import TimeoutSampler
 ```python
 TimeoutSampler(
     wait_timeout: float,
-    sleep: int,
-    func: Callable,
-    exceptions_dict: ExceptionsDict | None = None,
+    sleep: float,
+    func: Callable[..., Any],
+    exceptions_dict: Mapping[type[Exception], Sequence[ExceptionFilter]] | None = None,
     print_log: bool = True,
     print_func_log: bool = True,
     print_func_args: bool = True,
     sensitive_keys: frozenset[str] | set[str] | None = None,
-    func_args: tuple[Any] | None = None,
+    log_context: str = "",
+    func_args: tuple[Any, ...] | None = None,
     **func_kwargs: Any,
 )
 ```
@@ -28,20 +29,21 @@ TimeoutSampler(
 | Name | Type | Default | Description |
 |---|---|---|---|
 | `wait_timeout` | `float` | *(required)* | Maximum time in seconds to poll `func` before raising `TimeoutExpiredError`. |
-| `sleep` | `int` | *(required)* | Time in seconds to sleep between successive calls to `func`. |
-| `func` | `Callable` | *(required)* | The function to poll. Called as `func(*func_args, **func_kwargs)` on each iteration. |
-| `exceptions_dict` | `ExceptionsDict \| None` | `None` | Map of exception types to filter lists. Filters can be strings (matched as substrings of `str(exception)`) or callables (invoked with the exception instance, returning truthy to ignore). When `None`, defaults to `{Exception: []}` (all exceptions ignored). See [How Exception Matching Works](exception-matching-logic.html). |
+| `sleep` | `float` | *(required)* | Time in seconds to sleep between successive calls to `func`. |
+| `func` | `Callable[..., Any]` | *(required)* | The function to poll. Called as `func(*func_args, **func_kwargs)` on each iteration. |
+| `exceptions_dict` | `Mapping[type[Exception], Sequence[ExceptionFilter]] \| None` | `None` | Map of exception classes to filter sequences. Accepts `ExceptionsDict`, `dict[type[Exception], list[str]]`, or any mapping of exception classes to filter sequences. Filters can be strings (matched as substrings of `str(exception)`) or callables (invoked with the exception instance, returning truthy to ignore). When `None`, defaults to `{Exception: []}` (all exceptions ignored). See [How Exception Matching Works](exception-matching-logic.html). |
 | `print_log` | `bool` | `True` | Log a startup "Waiting for…" message and a final outcome line (succeeded / failed / timed out). |
 | `print_func_log` | `bool` | `True` | Include function module and name in the startup log message. |
 | `print_func_args` | `bool` | `True` | Include `func_args` and `func_kwargs` in the log when `print_func_log` is `True`. |
 | `sensitive_keys` | `frozenset[str] \| set[str] \| None` | `None` | Additional keys to redact from logged kwargs (case-insensitive exact match). Merged with the built-in default sensitive keys. See [Sensitive Key Redaction](#sensitive-key-redaction). |
-| `func_args` | `tuple[Any] \| None` | `None` | Positional arguments forwarded to `func`. Stored as an empty tuple when `None`. |
+| `log_context` | `str` | `""` | Outcome label used in the final log line for success, non-retried exception, or timeout. When empty, the label defaults to `Function: module.function`. Retries are not logged. |
+| `func_args` | `tuple[Any, ...] \| None` | `None` | Positional arguments forwarded to `func`. Stored as an empty tuple when `None`. |
 | `**func_kwargs` | `Any` | — | Keyword arguments forwarded to `func`. |
 
 > **Note:** When `exceptions_dict` is omitted (or `None`), it defaults to `{Exception: []}`, which silently ignores **all** exceptions raised inside `func` until the timeout expires. Pass an explicit empty dict `{}` to re-raise every exception immediately.
 
 
-> **Note:** The `exceptions_dict` is validated at construction time. Keys must be `Exception` subclasses, values must be lists, and filter items must be non-empty strings or callables. Passing invalid types (e.g., a class instead of a callable, or an empty string) raises `TypeError` immediately.
+> **Note:** The `exceptions_dict` is validated at construction time. It accepts any mapping of exception classes to sequences of filters (e.g. `dict[type[Exception], list[str]]`); values may be any sequence such as `list` or `tuple` — `str`/`bytes` are rejected as filter sequences. Keys must be `Exception` subclasses and filter items must be non-empty strings or callables. Passing invalid types (e.g., a class instead of a callable, or an empty string) raises `TypeError` immediately.
 
 ### Example — Basic Construction
 
@@ -246,12 +248,12 @@ These methods are not part of the public API but are documented for contributor 
 
 ```python
 @staticmethod
-_validate_exceptions_dict(exceptions_dict: ExceptionsDict) -> ExceptionsDict
+_validate_exceptions_dict(exceptions_dict: Mapping[type[Exception], Sequence[ExceptionFilter]]) -> ExceptionsDict
 ```
 
 Validates and returns a defensive copy of `exceptions_dict`. Called during `__init__`.
 
-**Raises:** `TypeError` if keys aren't `Exception` subclasses, values aren't lists, or filter items aren't non-empty strings or callables. Passing a class (e.g., `ValueError`) as a filter item instead of a callable also raises `TypeError`.
+**Raises:** `TypeError` if keys aren't `Exception` subclasses, values aren't sequences of filters (`str`/`bytes` are rejected), or filter items aren't non-empty strings or callables. Passing a class (e.g., `ValueError`) as a filter item instead of a callable also raises `TypeError`.
 
 ### `_is_exception_matched`
 
@@ -403,7 +405,7 @@ from timeout_sampler import ExceptionFilter, ExceptionsDict
 | Alias | Definition | Description |
 |---|---|---|
 | `ExceptionFilter` | `str \| Callable[[Exception], bool]` | A single filter item — either a substring to match against `str(exception)` or a callable that receives the exception and returns truthy to ignore. |
-| `ExceptionsDict` | `dict[type[Exception], list[ExceptionFilter]]` | Mapping of exception classes to their filter lists. Used as the type for the `exceptions_dict` parameter. |
+| `ExceptionsDict` | `dict[type[Exception], list[ExceptionFilter]]` | Concrete dict alias mapping exception classes to lists of their filters — constructible at runtime. `TimeoutSampler` and `retry` accept any `Mapping[type[Exception], Sequence[ExceptionFilter]]` for the `exceptions_dict` parameter. |
 
 ## Related Pages
 

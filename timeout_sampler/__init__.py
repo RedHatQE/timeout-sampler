@@ -4,16 +4,20 @@ import datetime
 import functools
 import sys
 import time
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, ParamSpec, TypeVar
 
 from simple_logger.logger import get_logger
 
 LOGGER = get_logger(name=__name__)
 
+P = ParamSpec("P")
+R = TypeVar("R")
+_E = TypeVar("_E", bound=Exception)
+
 # A filter for matching exceptions: a substring to match against str(exception) or a callable returning True to ignore.
 ExceptionFilter = str | Callable[[Exception], bool]
-# Mapping of exception classes to their filters. An empty list ignores all instances of that exception.
+# Concrete mapping of exception classes to their filter lists.
 ExceptionsDict = dict[type[Exception], list[ExceptionFilter]]
 
 __all__ = ["ExceptionFilter", "ExceptionsDict", "TimeoutExpiredError", "TimeoutSampler", "TimeoutWatch", "retry"]
@@ -88,13 +92,14 @@ class TimeoutSampler:
 
 
     Args:
-        wait_timeout (int): Time in seconds to wait for func to return a value equating to True
-        sleep (int): Time in seconds between calls to func
+        wait_timeout (float): Time in seconds to wait for func to return a value equating to True
+        sleep (float): Time in seconds between calls to func
         func (Callable): to be wrapped by TimeoutSampler
-        exceptions_dict (ExceptionsDict): Exception handling definition. Keys are exception classes to match
-            (using isinstance). Values are lists of filters — strings (matched against str(exception)) or
-            callables (invoked with the exception, returning True to ignore/retry). An empty list ignores
-            all instances of that exception. See the format example above.
+        exceptions_dict (Mapping[type[Exception], Sequence[ExceptionFilter]] | None): Exception handling definition
+            (including `ExceptionsDict` and `dict[type[Exception], list[str]]`). Mapping whose keys are exception
+            classes to match (using isinstance) and whose values are sequences of filters — strings (matched against
+            str(exception)) or callables (invoked with the exception, returning True to ignore/retry). An empty
+            sequence ignores all instances of that exception. See the format example above.
         print_log (bool): Log the startup waiting line and a final outcome line (succeeded / failed / timed out).
         print_func_log (bool): Add function call info to the startup waiting log
         print_func_args (bool): Include function arguments in log when print_func_log is True
@@ -120,17 +125,17 @@ class TimeoutSampler:
     def __init__(
         self,
         wait_timeout: float,
-        sleep: int,
-        func: Callable,
-        exceptions_dict: ExceptionsDict | None = None,
+        sleep: float,
+        func: Callable[..., Any],
+        exceptions_dict: Mapping[type[_E], Sequence[ExceptionFilter]] | None = None,
         print_log: bool = True,
         print_func_log: bool = True,
         print_func_args: bool = True,
         sensitive_keys: frozenset[str] | set[str] | None = None,
         log_context: str = "",
-        func_args: tuple[Any] | None = None,
+        func_args: tuple[Any, ...] | None = None,
         **func_kwargs: Any,
-    ):
+    ) -> None:
         self.wait_timeout = wait_timeout
         self.sleep = sleep
         self.func = func
@@ -147,31 +152,37 @@ class TimeoutSampler:
         else:
             self.sensitive_keys = self._DEFAULT_SENSITIVE_KEYS
         self.log_context = log_context
-        self.exceptions_dict = self._validate_exceptions_dict(
-            exceptions_dict=exceptions_dict if exceptions_dict is not None else {Exception: []}
+        self.exceptions_dict: ExceptionsDict = (
+            self._validate_exceptions_dict(exceptions_dict=exceptions_dict)
+            if exceptions_dict is not None
+            else self._validate_exceptions_dict(exceptions_dict={Exception: []})
         )
 
     @staticmethod
-    def _validate_exceptions_dict(exceptions_dict: ExceptionsDict) -> ExceptionsDict:
+    def _validate_exceptions_dict(exceptions_dict: Mapping[type[_E], Sequence[ExceptionFilter]]) -> ExceptionsDict:
         """Validate and return a defensive copy of exceptions_dict.
 
         Args:
-            exceptions_dict (ExceptionsDict): Exception handling definition to validate.
+            exceptions_dict (Mapping[type[Exception], Sequence[ExceptionFilter]]): Exception handling definition
+                (Mapping of exception subclasses to filter sequences) to validate.
 
         Returns:
             ExceptionsDict: A validated defensive copy of the input.
 
         Raises:
-            TypeError: If keys aren't Exception subclasses, values aren't lists,
-                or filter items aren't strings/callables.
+            TypeError: If exceptions_dict isn't a Mapping, keys aren't Exception subclasses,
+                values aren't sequences of filters (strings/bytes rejected), or filter items
+                aren't strings/callables.
         """
-        if not isinstance(exceptions_dict, dict):
-            raise TypeError(f"exceptions_dict must be a dict, got {type(exceptions_dict).__name__}")
+        if not isinstance(exceptions_dict, Mapping):
+            raise TypeError(f"exceptions_dict must be a dict or Mapping, got {type(exceptions_dict).__name__}")
         for key, value in exceptions_dict.items():
             if not isinstance(key, type) or not issubclass(key, Exception):
                 raise TypeError(f"exceptions_dict key {key!r} must be an Exception subclass, got {type(key).__name__}")
-            if not isinstance(value, list):
-                raise TypeError(f"exceptions_dict value for {key.__name__} must be a list, got {type(value).__name__}")
+            if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+                raise TypeError(
+                    f"exceptions_dict value for {key.__name__} must be a sequence of filters, got {type(value).__name__}"
+                )
             for filter_item in value:
                 if isinstance(filter_item, type):  # Must precede callable() check — classes are callable
                     raise TypeError(
@@ -191,7 +202,7 @@ class TimeoutSampler:
                     )
         return {k: list(v) for k, v in exceptions_dict.items()}
 
-    def _get_func_info(self, _func: Callable, type_: str) -> Any:
+    def _get_func_info(self, _func: Callable[..., Any], type_: str) -> Any:
         # If func is partial function.
         if getattr(_func, "func", None):
             return self._get_func_info(_func=_func.func, type_=type_)  # type: ignore
@@ -446,22 +457,23 @@ class TimeoutWatch:
 
 
 def retry(
-    wait_timeout: int,
-    sleep: int,
-    exceptions_dict: ExceptionsDict | None = None,
+    wait_timeout: float,
+    sleep: float,
+    exceptions_dict: Mapping[type[_E], Sequence[ExceptionFilter]] | None = None,
     print_log: bool = True,
     print_func_log: bool = True,
     print_func_args: bool = True,
     sensitive_keys: frozenset[str] | set[str] | None = None,
     log_context: str = "",
-) -> Callable:
+) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """
     Decorator for TimeoutSampler, For usage see TimeoutSampler.
 
     Args:
-        wait_timeout (int): Time in seconds to wait for func to return a value equating to True
-        sleep (int): Time in seconds between calls to func
-        exceptions_dict (dict): Exception handling definition
+        wait_timeout (float): Time in seconds to wait for func to return a value equating to True
+        sleep (float): Time in seconds between calls to func
+        exceptions_dict (Mapping[type[Exception], Sequence[ExceptionFilter]] | None): Exception handling definition
+            (including `ExceptionsDict` and `dict[type[Exception], list[str]]`)
         print_log (bool): Log the startup waiting line and a final outcome line
         print_func_log (bool): Add function call info to the startup waiting log
         print_func_args (bool): Include function arguments in log
@@ -471,7 +483,7 @@ def retry(
             When empty, ``Function: module.function`` is used as the label (matching the waiting-log identity).
 
     Returns:
-        Callable: The decorated function that will be retried on failure.
+        Callable[[Callable[P, R]], Callable[P, R]]: Decorator that wraps a callable to retry it until it returns a truthy value, preserving its parameter and return types.
 
     Raises:
         TimeoutExpiredError: When the decorated function fails to return a truthy value
@@ -481,14 +493,14 @@ def retry(
         from timeout_sampler import retry
 
         @retry(wait_timeout=1, sleep=1)
-        def always_succeeds():
+        def always_succeeds() -> bool:
             return True
     """
 
-    def decorator(func: Callable) -> Callable:
+    def decorator(func: Callable[P, R]) -> Callable[P, R]:
         @functools.wraps(func)
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            for sample in TimeoutSampler(
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            sampler = TimeoutSampler(
                 func=func,
                 wait_timeout=wait_timeout,
                 sleep=sleep,
@@ -499,10 +511,15 @@ def retry(
                 sensitive_keys=sensitive_keys,
                 log_context=log_context,
                 func_args=args,
-                **kwargs,
-            ):
+            )
+            sampler.func_kwargs = kwargs
+            for sample in sampler:
                 if sample:
-                    return sample
+                    result: R = sample
+                    return result
+
+            # Unreachable: TimeoutSampler.__iter__ always raises TimeoutExpiredError when the loop exits.
+            raise TimeoutExpiredError(value=f"{wait_timeout}")
 
         return wrapper
 
