@@ -225,8 +225,7 @@ def _dispatch_event(
                 ]
                 candidate = _run_filters(record=file_record, filters=stale_filters) if stale_filters else file_record
                 if candidate is not None:
-                    file_record = candidate
-                    file_args = (file_record,)
+                    file_args = (candidate,)
                     file_handler.handle(*file_args)
         else:
             file_args = (file_record,)

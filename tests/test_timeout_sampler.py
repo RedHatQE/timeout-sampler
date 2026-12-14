@@ -3266,3 +3266,72 @@ class TestLoggingSupport:
         assert "failed after" in content
         assert "*****" in content
         assert "multirotsecret77" not in content
+
+    def test_rotated_stale_handler_replacement_record_isolated_from_next_handler(self, tmp_path: Path) -> None:
+        # Finding 74598acb: after rotation, a stale handler's filter returning a replacement record must
+        # not leak into the next stale handler; every stale handler filters the original file_record.
+        log_path = tmp_path / "rotate-replace-iso.log"
+        rotated_path = tmp_path / "rotate-replace-iso.log.1"
+
+        def set_ctx_tag(record: logging.LogRecord) -> bool:
+            record.ctx_tag = "ok"  # type: ignore[attr-defined]
+            return True
+
+        def replace_record(record: logging.LogRecord) -> logging.LogRecord:
+            return logging.makeLogRecord(  # Replacement record OMITS ctx_tag.
+                dict={
+                    "name": record.name,
+                    "levelno": record.levelno,
+                    "levelname": record.levelname,
+                    "msg": record.msg,
+                    "args": (),
+                }
+            )
+
+        def require_ctx_tag(record: logging.LogRecord) -> bool:
+            return record.ctx_tag == "ok"  # type: ignore[attr-defined]  # AttributeError if fed the replacement.
+
+        handler_one = logging.FileHandler(filename=log_path, mode="a", encoding="utf-8")
+        handler_two = logging.FileHandler(filename=log_path, mode="a", encoding="utf-8")
+        handler_one.addFilter(filter=replace_record)
+        handler_two.addFilter(filter=require_ctx_tag)
+        root = logging.getLogger()
+        root.addHandler(hdlr=handler_one)
+        root.addHandler(hdlr=handler_two)
+        original_propagate = timeout_sampler.LOGGER.propagate
+        timeout_sampler.LOGGER.propagate = True
+        timeout_sampler.LOGGER.addFilter(filter=set_ctx_tag)
+        calls = iter(range(2))
+
+        def func() -> bool:
+            if next(calls) == 1:
+                raise ValueError("boom")
+            return False
+
+        iterator = iter(
+            TimeoutSampler(
+                wait_timeout=2,
+                sleep=0,
+                func=func,
+                exceptions_dict={},
+                log_file=log_path,
+                log_context="replace-iso",
+            )
+        )
+        try:
+            assert not next(iterator)  # Startup log written while both ancestor handlers are still active.
+            os.replace(src=log_path, dst=rotated_path)
+            with pytest.raises(TimeoutExpiredError):
+                # AttributeError from require_ctx_tag must not mask TimeoutExpiredError.
+                next(iterator)  # Non-retried failure logged via both stale handlers to the replacement file.
+        finally:
+            timeout_sampler.LOGGER.propagate = original_propagate
+            timeout_sampler.LOGGER.removeFilter(filter=set_ctx_tag)
+            root.removeHandler(hdlr=handler_one)
+            root.removeHandler(hdlr=handler_two)
+            handler_one.close()
+            handler_two.close()
+
+        assert log_path.exists()
+        content = log_path.read_text(encoding="utf-8")
+        assert "replace-iso failed after" in content
