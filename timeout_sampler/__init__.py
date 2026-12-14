@@ -223,13 +223,10 @@ def _dispatch_event(
                     for f in list(stale_handler.filters)
                     if _DuplicateFilter is None or type(f) is not _DuplicateFilter
                 ]
-                candidate = (
-                    _run_filters(record=copy.copy(x=file_record), filters=stale_filters)
-                    if stale_filters
-                    else file_record
-                )
+                candidate = _run_filters(record=file_record, filters=stale_filters) if stale_filters else file_record
                 if candidate is not None:
-                    file_args = (candidate,)
+                    file_record = candidate
+                    file_args = (file_record,)
                     file_handler.handle(*file_args)
         else:
             file_args = (file_record,)

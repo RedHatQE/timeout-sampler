@@ -3218,3 +3218,51 @@ class TestLoggingSupport:
         content = log_path.read_text(encoding="utf-8")
         assert "comp-ok succeeded after" in content
         assert "comp-fail failed after" in content
+
+    def test_rotated_multi_ancestor_handlers_preserve_first_handler_redaction(self, tmp_path: Path) -> None:
+        # Finding 153205fb: with two ancestor handlers after rotation, the filter-less second handler
+        # must still see the already-masked record, so the replacement file never leaks the secret.
+        log_path = tmp_path / "rotate-multi-redact.log"
+        rotated_path = tmp_path / "rotate-multi-redact.log.1"
+        redacting_handler = logging.FileHandler(filename=log_path, mode="a", encoding="utf-8")
+        redacting_handler.addFilter(filter=RedactingFilter(patterns=["password"]))
+        plain_handler = logging.FileHandler(filename=log_path, mode="a", encoding="utf-8")
+        root = logging.getLogger()
+        root.addHandler(hdlr=redacting_handler)
+        root.addHandler(hdlr=plain_handler)
+        original_propagate = timeout_sampler.LOGGER.propagate
+        timeout_sampler.LOGGER.propagate = True
+        calls = iter(range(2))
+
+        def func() -> bool:
+            if next(calls) == 1:
+                raise ValueError("password=multirotsecret77")  # pragma: allowlist secret
+            return False
+
+        iterator = iter(
+            TimeoutSampler(
+                wait_timeout=2,
+                sleep=0,
+                func=func,
+                exceptions_dict={},
+                log_file=log_path,
+                log_context="multi-rot",
+            )
+        )
+        try:
+            assert not next(iterator)  # Startup log written while both ancestor handlers are still active.
+            os.replace(src=log_path, dst=rotated_path)
+            with pytest.raises(TimeoutExpiredError):
+                next(iterator)  # Non-retried failure is logged to the replacement file.
+        finally:
+            timeout_sampler.LOGGER.propagate = original_propagate
+            root.removeHandler(hdlr=redacting_handler)
+            root.removeHandler(hdlr=plain_handler)
+            redacting_handler.close()
+            plain_handler.close()
+
+        assert log_path.exists()
+        content = log_path.read_text(encoding="utf-8")
+        assert "failed after" in content
+        assert "*****" in content
+        assert "multirotsecret77" not in content
