@@ -1,0 +1,41 @@
+name: Docs Guard
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  no-generated-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Reject generated docs in the PR
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          diff_file="$(mktemp)"
+          trap 'rm -f "$diff_file"' EXIT
+
+          git diff --name-status -z --diff-filter=AMR -M "origin/${BASE_REF}...HEAD" > "$diff_file"
+
+          offenders=()
+          while IFS= read -r -d '' field; do
+            [[ "$field" =~ ^[ACDMRTUXB][0-9]*$ ]] && continue
+            [[ "$field" == docs/* ]] || continue
+            [[ "$field" == docs/nav.json ]] && continue
+            [[ "$field" =~ ^docs/(.*/)?[^/]+\.md$ ]] && continue
+            offenders+=("$field")
+          done < "$diff_file"
+
+          if [ "${#offenders[@]}" -gt 0 ]; then
+            echo "::error::Generated docs must not be committed — the site is built on main from the docs sources."
+            printf '%s\n' "${offenders[@]}"
+            echo "Everything under docs/ other than docs/**/*.md and docs/nav.json is build output of"
+            echo ".github/workflows/docs.yml — edit the markdown source instead."
+            exit 1
+          fi
+          echo "No generated docs in the diff."

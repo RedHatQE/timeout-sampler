@@ -9,7 +9,9 @@ repos:
       - id: debug-statements
       - id: trailing-whitespace
         args: [--markdown-linebreak-ext=md] # Do not process Markdown files.
+        exclude: ^docs/
       - id: end-of-file-fixer
+        exclude: ^docs/
       - id: check-ast
       - id: check-builtin-literals
       - id: check-docstring-first
@@ -30,6 +32,7 @@ repos:
     rev: v1.5.0
     hooks:
       - id: detect-secrets
+        exclude: ^docs/
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.17.6

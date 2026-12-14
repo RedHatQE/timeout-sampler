@@ -1,0 +1,37 @@
+{
+  "groups": [
+    {
+      "name": "Getting Started",
+      "pages": ["quickstart"]
+    },
+    {
+      "name": "User Guides",
+      "pages": [
+        "polling-with-timeout-sampler",
+        "using-the-retry-decorator",
+        "handling-exceptions",
+        "callable-exception-filters",
+        "controlling-logging",
+        "sensitive-key-redaction",
+        "tracking-elapsed-time"
+      ]
+    },
+    {
+      "name": "Recipes",
+      "pages": ["common-polling-patterns"]
+    },
+    {
+      "name": "Reference",
+      "pages": [
+        "api-timeout-sampler",
+        "api-retry-decorator",
+        "api-timeout-watch",
+        "api-exceptions"
+      ]
+    },
+    {
+      "name": "Internals",
+      "pages": ["exception-matching-logic"]
+    }
+  ]
+}
