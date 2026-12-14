@@ -178,7 +178,7 @@ for sample in TimeoutSampler(
         break
 ```
 
-Each sampler gets an isolated logger, so multiple samplers writing to different paths don't collide or cross-talk. The file is opened lazily on the first log write and reopened automatically if it is rotated externally (e.g., when sharing a path with `python-simple-logger`). The file handler is closed when iteration finishes, and console output is unchanged.
+Each sampler gets an isolated logger, so multiple samplers writing to different paths don't collide or cross-talk. The file is opened when iteration starts (not at construction), reopens automatically if it is rotated externally, and closes when iteration finishes. If the file cannot be opened, a warning is logged and polling continues. Console output uses the module logger's existing console handlers, preserving their thresholds and filters.
 
 The same parameter works on the decorator:
 

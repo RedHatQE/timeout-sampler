@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import functools
+import inspect
 import logging
 import os
 import sys
@@ -24,10 +25,15 @@ except ImportError:
 def _init_module_logger() -> logging.Logger:
     raw_env_log_file = os.environ.get("TIMEOUT_SAMPLER_LOG_FILE")
     env_log_file = raw_env_log_file if raw_env_log_file and raw_env_log_file.strip() else None
+    module_logger = logging.getLogger(name=__name__)
+    preexisting_handlers = list(module_logger.handlers)
     try:
         return get_logger(name=__name__, filename=env_log_file)
     except OSError as exc:
-        logging.getLogger(name=__name__).handlers.clear()
+        for handler in list(module_logger.handlers):
+            if handler not in preexisting_handlers:
+                module_logger.removeHandler(hdlr=handler)
+                handler.close()
         fallback_logger = get_logger(name=__name__)
         fallback_logger.warning(
             msg=(
@@ -51,34 +57,42 @@ def _elapsed_time_log(elapsed_time: float) -> str:
     return f"Elapsed time: {elapsed_time} [{datetime.timedelta(seconds=elapsed_time)}]"
 
 
-def _create_file_logger(log_file: str) -> tuple[logging.Logger, logging.FileHandler]:
-    logger_cls = type(LOGGER)
-    file_logger: logging.Logger = logger_cls(name=__name__)
-    file_logger.setLevel(level=LOGGER.level)
+class _SafeWatchedFileHandler(WatchedFileHandler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            super().emit(record=record)
+        except OSError:
+            self.handleError(record=record)
+
+
+def _create_file_logger() -> logging.Logger:
+    file_logger: logging.Logger = type(LOGGER)(name=__name__)
+    # Assign level directly on the brand-new unregistered logger to avoid
+    # Logger.setLevel() invalidating the shared logging manager cache.
+    file_logger.level = LOGGER.level
+    for handler in LOGGER.handlers:
+        if not isinstance(handler, logging.FileHandler):
+            file_logger.addHandler(hdlr=handler)
+    file_logger.propagate = False
+    return file_logger
+
+
+def _open_file_handler(log_file: str) -> logging.FileHandler:
     formatter = LOGGER.handlers[0].formatter if LOGGER.handlers else None
-
-    console_handler = logging.StreamHandler()
-    if formatter is not None:
-        console_handler.setFormatter(fmt=formatter)
-    file_logger.addHandler(hdlr=console_handler)
-
     file_handler: logging.FileHandler
     if _RotatingFileHandler is not None:
+        # delay=False preserves group/ACL ownership during rollover in python-simple-logger.
         file_handler = _RotatingFileHandler(
             filename=log_file,
             maxBytes=_FILE_MAX_BYTES,
             backupCount=_FILE_BACKUP_COUNT,
-            delay=True,
         )
     else:
-        file_handler = WatchedFileHandler(filename=log_file, mode="a", encoding="utf-8", delay=True)
+        file_handler = _SafeWatchedFileHandler(filename=log_file, mode="a", encoding="utf-8")
     if formatter is not None:
         file_handler.setFormatter(fmt=formatter)
     file_handler.setLevel(level=LOGGER.level)
-    file_logger.addHandler(hdlr=file_handler)
-
-    file_logger.propagate = False
-    return file_logger, file_handler
+    return file_handler
 
 
 class TimeoutExpiredError(Exception):
@@ -223,18 +237,13 @@ class TimeoutSampler:
         self.exceptions_dict = self._validate_exceptions_dict(
             exceptions_dict=exceptions_dict if exceptions_dict is not None else {Exception: []}
         )
-        self._logger, self._file_handler = self._resolve_logger(log_file=log_file, logger=logger)
-
-    def __del__(self) -> None:
-        file_handler = getattr(self, "_file_handler", None)
-        if file_handler is not None:
-            file_handler.close()
+        self._logger, self._log_file = self._resolve_logger(log_file=log_file, logger=logger)
 
     @staticmethod
     def _resolve_logger(
         log_file: str | os.PathLike[str] | None,
         logger: logging.Logger | None,
-    ) -> tuple[logging.Logger, logging.FileHandler | None]:
+    ) -> tuple[logging.Logger, str | None]:
         if log_file is not None and logger is not None:
             raise ValueError("Cannot specify both 'log_file' and 'logger'")
         if logger is not None:
@@ -249,19 +258,35 @@ class TimeoutSampler:
                 raise TypeError(f"log_file must represent a string path, got {type(log_file_path).__name__}")
             if not log_file_path.strip():
                 raise ValueError("log_file must not be empty or whitespace")
-            return _create_file_logger(log_file=log_file_path)
+            return _create_file_logger(), log_file_path
         return LOGGER, None
 
     def _log_success(self, msg: str) -> None:
         success_fn = getattr(self._logger, "success", None)
         if callable(success_fn):
             try:
-                args = (msg,)
-                success_fn(*args)
-            except TypeError:
-                self._logger.info(msg=msg)
-        else:
-            self._logger.info(msg=msg)
+                sig = inspect.signature(obj=success_fn)
+            except (TypeError, ValueError):
+                sig = None
+
+            if sig is not None:
+                bind_args = (msg,)
+                try:
+                    bound = sig.bind(*bind_args)
+                except TypeError:
+                    try:
+                        bound = sig.bind(msg=msg)
+                    except TypeError:
+                        self._logger.info(msg=msg)
+                        return
+                success_fn(*bound.args, **bound.kwargs)
+                return
+
+            args = (msg,)
+            success_fn(*args)
+            return
+
+        self._logger.info(msg=msg)
 
     @staticmethod
     def _validate_exceptions_dict(exceptions_dict: ExceptionsDict) -> ExceptionsDict:
@@ -411,6 +436,16 @@ class TimeoutSampler:
         Raises:
             TimeoutExpiredError: if `func` takes longer than `wait_timeout` seconds to return a value
         """
+        file_handler: logging.FileHandler | None = None
+        if self._log_file is not None:
+            try:
+                file_handler = _open_file_handler(log_file=self._log_file)
+            except OSError as exc:
+                self._logger.warning(
+                    msg=f"Failed to open log_file {self._log_file!r}: {exc}; continuing without file logging"
+                )
+            else:
+                self._logger.addHandler(hdlr=file_handler)
         try:
             timeout_watch = TimeoutWatch(timeout=self.wait_timeout)
             if self.print_log:
@@ -472,8 +507,9 @@ class TimeoutSampler:
                 raise timeout_error
             raise timeout_error from last_exp
         finally:
-            if self._file_handler is not None:
-                self._file_handler.close()
+            if file_handler is not None:
+                self._logger.removeHandler(hdlr=file_handler)
+                file_handler.close()
 
     @staticmethod
     def _is_exception_matched(
