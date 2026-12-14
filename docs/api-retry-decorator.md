@@ -38,7 +38,7 @@ def retry(
 |---|---|---|---|
 | `wait_timeout` | `float` | *(required)* | Maximum time in seconds to keep retrying the decorated function. |
 | `sleep` | `float` | *(required)* | Time in seconds to wait between each call to the decorated function. |
-| `exceptions_dict` | `dict[type[Exception], list[str \| Callable[[Exception], bool]]] \| None` | `None` | Exception filter map. Values can be substring strings or callables that receive the exception and return truthy to ignore. When `None`, defaults to `{Exception: []}` (all exceptions ignored). See [How Exception Matching Works](exception-matching-logic.html). |
+| `exceptions_dict` | `ExceptionsDict \| None` | `None` | Exception filter map. Accepts any mapping of exception classes to sequences of filters (e.g. `dict[type[Exception], list[str]]`). Values can be substring strings or callables that receive the exception and return truthy to ignore. When `None`, defaults to `{Exception: []}` (all exceptions ignored). See [How Exception Matching Works](exception-matching-logic.html). |
 | `print_log` | `bool` | `True` | When `True`, logs elapsed time and timeout configuration. See [Controlling Log Output](controlling-logging.html). |
 | `print_func_log` | `bool` | `True` | When `True`, includes function module and name in log output. |
 | `print_func_args` | `bool` | `True` | When `True` (and `print_func_log` is also `True`), includes function arguments and keyword arguments in log output. |

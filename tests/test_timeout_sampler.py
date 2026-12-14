@@ -4,7 +4,9 @@ import os
 import re
 import shutil
 import subprocess
+import zipfile
 from pathlib import Path
+from types import MappingProxyType
 from typing import NoReturn
 from unittest.mock import MagicMock
 
@@ -529,15 +531,26 @@ def test_retry_typed_function_never_truthy_raises_timeout_expired_error():
 
 
 VALID_RETRY_SOURCE = """
-from timeout_sampler import retry
+from timeout_sampler import TimeoutSampler, retry
+
+excs: dict[type[Exception], list[str]] = {ValueError: ["boom"]}
 
 
 @retry(wait_timeout=1.0, sleep=0.1, print_log=False)
-def greet(name: str, count: int = 1) -> str:
-    return f"hello {name} and {count}"
+def greet(name: str, sleep: int = 1) -> str:
+    return f"hello {name} and {sleep}"
 
 
-result: str = greet("world", count=2)
+result: str = greet("world", sleep=2)
+
+
+@retry(wait_timeout=1.0, sleep=0.1, exceptions_dict=excs, print_log=False)
+def greet_with_excs(name: str, sleep: int = 1) -> str:
+    return f"hello {name} and {sleep}"
+
+
+excs_result: str = greet_with_excs("world", sleep=2)
+sampler = TimeoutSampler(wait_timeout=1.0, sleep=0.1, func=greet, exceptions_dict=excs, print_log=False)
 """
 
 INVALID_RETRY_SOURCE = """
@@ -545,23 +558,62 @@ from timeout_sampler import retry
 
 
 @retry(wait_timeout=1.0, sleep=0.1, print_log=False)
-def greet(name: str, count: int = 1) -> str:
-    return f"hello {name} and {count}"
+def greet(name: str, sleep: int = 1) -> str:
+    return f"hello {name} and {sleep}"
 
 
-result: int = greet(42, count=2)
+result: int = greet(42, sleep=2)
 """
 
 
 def test_retry_mypy_disallow_untyped_decorators(tmp_path):
-    """Typed @retry passes mypy --disallow-untyped-decorators; type errors are still reported."""
+    """Wheel ships py.typed; typed @retry passes mypy --disallow-untyped-decorators in an isolated venv."""
+    uv_bin = shutil.which(cmd="uv")
+    if uv_bin is None:
+        pytest.skip("uv not found on PATH")
+
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+    dist_dir = tmp_path / "dist"
+    build = subprocess.run(
+        args=[uv_bin, "build", "--wheel", "--out-dir", str(dist_dir)],
+        cwd=repo_root,
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    if build.returncode != 0:
+        pytest.skip(f"wheel build failed (offline?): {build.stderr}")
+
+    wheel = next(dist_dir.glob("*.whl"))
+    with zipfile.ZipFile(wheel) as zf:
+        assert "timeout_sampler/py.typed" in zf.namelist(), "built wheel must ship the PEP 561 marker"
+
+    venv_dir = tmp_path / "venv"
+    subprocess.run(
+        args=[uv_bin, "venv", "--no-project", str(venv_dir)],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    venv_py = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    subprocess.run(
+        args=[uv_bin, "pip", "install", "--python", str(venv_py), "--no-deps", str(wheel)],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+
     mypy_bin = shutil.which(cmd="mypy")
     uvx_bin = shutil.which(cmd="uvx")
-    if mypy_bin is None and uvx_bin is None:
+    if mypy_bin is not None:
+        mypy_cmd = [mypy_bin]
+    elif uvx_bin is not None:
+        mypy_cmd = [uvx_bin, "mypy==2.4.1"]  # pinned to match .pre-commit-config.yaml
+        probe = subprocess.run(args=mypy_cmd + ["--version"], capture_output=True, check=False, text=True)
+        if probe.returncode != 0:
+            pytest.skip(f"pinned mypy unavailable (offline?): {probe.stderr}")
+    else:
         pytest.skip("mypy (or uvx to run it) not found on PATH")
-
-    mypy_cmd = [mypy_bin] if mypy_bin else [uvx_bin, "mypy"]
-    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 
     valid_file = tmp_path / "valid_retry.py"
     valid_file.write_text(data=VALID_RETRY_SOURCE)
@@ -570,9 +622,9 @@ def test_retry_mypy_disallow_untyped_decorators(tmp_path):
 
     def _run_mypy(target: Path) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            args=mypy_cmd + ["--disallow-untyped-decorators", "--no-error-summary", str(target)],
-            cwd=repo_root,
-            env={**os.environ, "MYPYPATH": str(repo_root)},
+            args=mypy_cmd
+            + ["--python-executable", str(venv_py), "--disallow-untyped-decorators", "--no-error-summary", str(target)],
+            cwd=tmp_path,
             capture_output=True,
             check=False,
             text=True,
@@ -587,6 +639,48 @@ def test_retry_mypy_disallow_untyped_decorators(tmp_path):
     assert "arg-type" in invalid_output
     assert "assignment" in invalid_output
     assert "Untyped decorator" not in invalid_output
+    assert "import-untyped" not in invalid_output
+
+
+def test_retry_kwargs_colliding_with_sampler_init_params(caplog):
+    """@retry passes colliding kwargs to the wrapped function and still retries properly."""
+    calls = []
+
+    @retry(
+        wait_timeout=5.0,
+        sleep=0,
+        exceptions_dict={ValueError: ["temporary"]},
+        print_log=True,
+        print_func_log=True,
+        print_func_args=True,
+    )
+    def colliding_func(
+        sleep: int,
+        wait_timeout: float,
+        func: str,
+        log_context: str,
+        func_args: str,
+        print_log: bool,
+        token: str,
+    ) -> tuple[int, float, str, str, str, bool, str]:
+        calls.append(sleep)
+        if len(calls) == 1:
+            raise ValueError("temporary failure")
+        return (sleep, wait_timeout, func, log_context, func_args, print_log, token)
+
+    result = colliding_func(
+        sleep=5,
+        wait_timeout=9.5,
+        func="ok",
+        log_context="user",
+        func_args="my-args",
+        print_log=False,
+        token="super-secret-value",  # pragma: allowlist secret
+    )
+    assert result == (5, 9.5, "ok", "user", "my-args", False, "super-secret-value")
+    assert calls == [5, 5]  # first call raised a filtered exception and was retried
+    assert "super-secret-value" not in caplog.text
+    assert "***" in caplog.text
 
 
 # callable filter tests
@@ -768,13 +862,58 @@ class TestCallableExceptionFilter:
         ],
     )
     def test_non_dict_exceptions_dict_raises_type_error(self, invalid_dict: object) -> None:
-        """exceptions_dict must be a dict."""
+        """exceptions_dict must be a dict or Mapping."""
         with pytest.raises(TypeError, match="exceptions_dict must be a dict"):
             TimeoutSampler(
                 wait_timeout=1,
                 sleep=1,
                 func=lambda: None,
                 exceptions_dict=invalid_dict,
+                print_log=False,
+            )
+
+    def test_mapping_and_sequence_exceptions_dict_accepted(self) -> None:
+        """Read-only Mapping with tuple filters is accepted, copied to dict/list, and matches at runtime."""
+        mapping = MappingProxyType(mapping={StatusError: ("502",)})
+        sampler = TimeoutSampler(
+            wait_timeout=1,
+            sleep=0.1,
+            func=self._raise_status_error,
+            exceptions_dict=mapping,
+            print_log=False,
+            status=502,
+        )
+        assert isinstance(sampler.exceptions_dict, dict)
+        assert isinstance(sampler.exceptions_dict[StatusError], list)
+        assert sampler.exceptions_dict[StatusError] == ["502"]
+
+        # The tuple filter still matches at runtime: StatusError("502") is retried until timeout.
+        def _sampler_with_mapping():
+            for _ in sampler:
+                continue
+
+        with pytest.raises(TimeoutExpiredError) as exc_info:
+            _sampler_with_mapping()
+        assert exc_info.value.last_exp is not None
+        assert exc_info.value.last_exp.status == 502
+
+    @pytest.mark.parametrize(
+        "invalid_value",
+        [
+            pytest.param("502", id="test_str_value_rejected"),
+            pytest.param(b"502", id="test_bytes_value_rejected"),
+            pytest.param({"502"}, id="test_set_value_rejected"),
+            pytest.param(123, id="test_int_value_rejected"),
+        ],
+    )
+    def test_invalid_exceptions_dict_value_raises_type_error(self, invalid_value: object) -> None:
+        """exceptions_dict values must be sequences of filters (strings and bytes rejected)."""
+        with pytest.raises(TypeError, match="must be a sequence of filters"):
+            TimeoutSampler(
+                wait_timeout=1,
+                sleep=1,
+                func=lambda: None,
+                exceptions_dict={StatusError: invalid_value},
                 print_log=False,
             )
 
