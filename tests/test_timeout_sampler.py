@@ -3017,3 +3017,104 @@ class TestLoggingSupport:
             assert record.lineno == 42
             assert record.funcName == "custom_fn"
         assert "succeeded after" in log_path.read_text(encoding="utf-8")
+
+    def test_redacting_filter_redacts_duplicatefilter_quoted_credentials_on_console(self, tmp_path: Path) -> None:
+        # Finding #1: RedactingFilter runs after DuplicateFilter, so credentials quoted inside a
+        # [DuplicateFilter: ...] console annotation are masked; the file record bypasses DuplicateFilter.
+        log_path = tmp_path / "redact-dup.log"
+        original_filters = list(timeout_sampler.LOGGER.filters)
+        duplicate_filter = DuplicateFilter()
+        redacting_filter = RedactingFilter(patterns=["password"])
+        timeout_sampler.LOGGER.filters = [duplicate_filter, redacting_filter]
+        for _ in range(3):
+            # Seeds DuplicateFilter state: the raw credential is stored and repeated twice.
+            timeout_sampler.LOGGER.info(msg="password=dupsecret42")  # pragma: allowlist secret
+        console_handler = _ListHandler()
+        timeout_sampler.LOGGER.addHandler(hdlr=console_handler)
+        try:
+            for sample in TimeoutSampler(
+                wait_timeout=1,
+                sleep=0,
+                func=lambda: True,
+                log_file=log_path,
+                log_context="redact-dup",
+            ):
+                if sample:
+                    break
+            console_text = "\n".join(record.getMessage() for record in console_handler.records)
+        finally:
+            timeout_sampler.LOGGER.removeHandler(hdlr=console_handler)
+            timeout_sampler.LOGGER.filters = original_filters
+
+        file_text = log_path.read_text(encoding="utf-8")
+        assert any("Waiting for" in record.getMessage() for record in console_handler.records)
+        assert "dupsecret42" not in console_text  # pragma: allowlist secret
+        # The quoted credential was masked — RedactingFilter ran after DuplicateFilter's annotation.
+        assert "*****" in console_text
+        assert "[DuplicateFilter:" not in file_text
+        assert "dupsecret42" not in file_text  # pragma: allowlist secret
+
+    def test_matching_ancestor_file_handler_receives_consecutive_repeated_records(self, tmp_path: Path) -> None:
+        # Finding #2: DuplicateFilter drops only console records — a matching ancestor FileHandler
+        # on the sampler's path receives both identical startup lines, unannotated.
+        log_path = tmp_path / "repeat-check.log"
+        root_file_handler = logging.FileHandler(filename=log_path, mode="a", encoding="utf-8")
+        root = logging.getLogger()
+        root.addHandler(hdlr=root_file_handler)
+        original_propagate = timeout_sampler.LOGGER.propagate
+        duplicate_filter = DuplicateFilter()
+        timeout_sampler.LOGGER.propagate = True
+        timeout_sampler.LOGGER.addFilter(filter=duplicate_filter)
+        try:
+            for _ in range(2):
+                for sample in TimeoutSampler(
+                    wait_timeout=1,
+                    sleep=0,
+                    func=lambda: True,
+                    print_func_log=False,
+                    log_file=log_path,
+                    log_context="repeat-check",
+                ):
+                    if sample:
+                        break
+        finally:
+            timeout_sampler.LOGGER.propagate = original_propagate
+            timeout_sampler.LOGGER.removeFilter(filter=duplicate_filter)
+            root.removeHandler(hdlr=root_file_handler)
+            root_file_handler.close()
+
+        content = log_path.read_text(encoding="utf-8")
+        assert content.count("Waiting for 1 seconds") == 2  # not dropped by DuplicateFilter
+        assert "[DuplicateFilter:" not in content
+
+    def test_rotated_ancestor_handler_does_not_strand_outcome_log(self, tmp_path: Path) -> None:
+        # Finding #3: after external rotation the plain ancestor no longer matches the active path,
+        # so the sampler's rotation-aware handler reopens the replacement file and writes the outcome.
+        log_path = tmp_path / "rotate-ancestor.log"
+        rotated_path = tmp_path / "rotate-ancestor.log.1"
+        root_file_handler = logging.FileHandler(filename=log_path, mode="a", encoding="utf-8")
+        root = logging.getLogger()
+        root.addHandler(hdlr=root_file_handler)
+        original_propagate = timeout_sampler.LOGGER.propagate
+        timeout_sampler.LOGGER.propagate = True
+        iterator = iter(
+            TimeoutSampler(
+                wait_timeout=2,
+                sleep=0,
+                func=lambda: True,
+                print_func_log=False,
+                log_file=log_path,
+                log_context="rotate-ancestor",
+            )
+        )
+        try:
+            assert next(iterator)  # Startup reaches the ancestor while it still matches the active file.
+            os.replace(src=log_path, dst=rotated_path)
+            iterator.close()
+        finally:
+            timeout_sampler.LOGGER.propagate = original_propagate
+            root.removeHandler(hdlr=root_file_handler)
+            root_file_handler.close()
+
+        assert "Waiting for" in rotated_path.read_text(encoding="utf-8")
+        assert "rotate-ancestor succeeded after" in log_path.read_text(encoding="utf-8")

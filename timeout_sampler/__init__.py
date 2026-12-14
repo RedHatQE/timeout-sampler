@@ -27,6 +27,11 @@ try:
 except ImportError:
     _DuplicateFilter = None
 
+try:
+    from simple_logger.logger import RedactingFilter as _RedactingFilter
+except ImportError:
+    _RedactingFilter = None
+
 
 def _init_module_logger() -> logging.Logger:
     raw_env_log_file = os.environ.get("TIMEOUT_SAMPLER_LOG_FILE")
@@ -97,16 +102,36 @@ def _run_filters(record: logging.LogRecord, filters: Sequence[Any]) -> logging.L
     return record
 
 
-def _has_ancestor_file_handler(target_file: str) -> bool:
+def _is_handler_writing_active_file(handler: logging.FileHandler, target_file: str) -> bool:
+    if not _is_same_log_path(path_a=handler.baseFilename, path_b=target_file):
+        return False
+    if isinstance(handler, WatchedFileHandler) or (
+        _RotatingFileHandler is not None and isinstance(handler, _RotatingFileHandler)
+    ):
+        return True
+    if handler.stream is None:
+        return True
+    try:
+        fstat_args = (handler.stream.fileno(),)
+        stream_stat = os.fstat(*fstat_args)
+        stat_args = (target_file,)
+        path_stat = os.stat(*stat_args)
+    except (OSError, ValueError):
+        return False
+    return (stream_stat.st_dev, stream_stat.st_ino) == (path_stat.st_dev, path_stat.st_ino)
+
+
+def _get_active_ancestor_file_handlers(target_file: str) -> list[logging.FileHandler]:
+    matching: list[logging.FileHandler] = []
     current: logging.Logger | None = LOGGER.parent if LOGGER.propagate else None
     while current is not None:
         for handler in list(current.handlers):
-            if isinstance(handler, logging.FileHandler) and _is_same_log_path(
-                path_a=handler.baseFilename, path_b=target_file
+            if isinstance(handler, logging.FileHandler) and _is_handler_writing_active_file(
+                handler=handler, target_file=target_file
             ):
-                return True
+                matching.append(handler)
         current = current.parent if current.propagate else None
-    return False
+    return matching
 
 
 def _find_caller(stacklevel: int) -> tuple[str, int, str, str | None]:
@@ -144,42 +169,61 @@ def _dispatch_event(
         sinfo=sinfo,
     )
 
-    # Run all logger-level filters ONCE (excluding exact _DuplicateFilter so it never
-    # rewrites file records, while _DuplicateFilter subclasses that also redact still run).
-    all_filters = list(LOGGER.filters)
-    shared_filters = [f for f in all_filters if _DuplicateFilter is None or type(f) is not _DuplicateFilter]
-    dup_filters = [f for f in all_filters if _DuplicateFilter is not None and type(f) is _DuplicateFilter]
+    file_record: logging.LogRecord = record
+    console_record: logging.LogRecord | None = None if LOGGER.disabled else copy.copy(x=record)
 
-    filtered = _run_filters(record=record, filters=shared_filters)
-    if filtered is None:
-        return
-    record = filtered
+    for log_filter in list(LOGGER.filters):
+        if _DuplicateFilter is not None and type(log_filter) is _DuplicateFilter:
+            if console_record is not None:
+                console_record = _run_filters(record=console_record, filters=[log_filter])
+            continue
+
+        if _RedactingFilter is not None and isinstance(log_filter, _RedactingFilter):
+            redacted_file = _run_filters(record=file_record, filters=[log_filter])
+            if redacted_file is None:
+                return
+            file_record = redacted_file
+            if console_record is not None:
+                console_record = _run_filters(record=console_record, filters=[log_filter])
+            continue
+
+        # Custom or stateful filter (including _DuplicateFilter subclasses): run ONCE per event
+        # so stateful filters never diverge between file and console.
+        prev_msg = file_record.msg
+        filtered_file = _run_filters(record=file_record, filters=[log_filter])
+        if filtered_file is None:
+            return
+        file_record = filtered_file
+        if console_record is not None and file_record.msg != prev_msg:
+            console_record.msg = file_record.msg
 
     target_file = file_handler.baseFilename if file_handler is not None else None
-    ancestor_owns_file = (
-        not LOGGER.disabled and target_file is not None and _has_ancestor_file_handler(target_file=target_file)
+    active_ancestor_files = (
+        [] if (LOGGER.disabled or target_file is None) else _get_active_ancestor_file_handlers(target_file=target_file)
     )
 
     handled_by_file = False
-    if file_handler is not None and not ancestor_owns_file and record.levelno >= file_handler.level:
-        file_args = (record,)
+    if active_ancestor_files:
+        for ancestor_handler in active_ancestor_files:
+            if file_record.levelno >= ancestor_handler.level:
+                ancestor_args = (file_record,)
+                ancestor_handler.handle(*ancestor_args)
+        handled_by_file = True
+    elif file_handler is not None and file_record.levelno >= file_handler.level:
+        file_args = (file_record,)
         file_handler.handle(*file_args)
         handled_by_file = True
 
-    if LOGGER.disabled:
+    if console_record is None:
         return
 
-    console_record = copy.copy(x=record)
-    console_filtered = _run_filters(record=console_record, filters=dup_filters)
-    if console_filtered is None:
-        return
-    console_record = console_filtered
-
-    found = 0
+    found = len(active_ancestor_files)
     current: logging.Logger | None = LOGGER
     while current is not None:
         for handler in list(current.handlers):
             if current is LOGGER and isinstance(handler, logging.FileHandler):
+                continue
+            if handler in active_ancestor_files:
                 continue
             found += 1
             if console_record.levelno >= handler.level:
