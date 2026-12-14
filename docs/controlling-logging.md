@@ -178,7 +178,7 @@ for sample in TimeoutSampler(
         break
 ```
 
-Each sampler gets an isolated logger, so multiple samplers writing to different paths don't collide or cross-talk. The file handler is closed when iteration finishes, and console output is unchanged.
+Each sampler gets an isolated logger, so multiple samplers writing to different paths don't collide or cross-talk. The file is opened lazily on the first log write and reopened automatically if it is rotated externally (e.g., when sharing a path with `python-simple-logger`). The file handler is closed when iteration finishes, and console output is unchanged.
 
 The same parameter works on the decorator:
 
@@ -199,7 +199,7 @@ To give the module's own logger a default file destination, set `TIMEOUT_SAMPLER
 export TIMEOUT_SAMPLER_LOG_FILE=/var/log/timeout-sampler.log
 ```
 
-The variable is read once at import time. Empty or whitespace-only values are treated as unset and create no file. This affects the module logger's output only; it does not change the behavior of `log_file` or `logger` on individual samplers.
+The variable is read once at import time. Empty or whitespace-only values are treated as unset and create no file. If the configured path cannot be opened at import time, `timeout-sampler` logs a warning and falls back to console logging instead of failing the import. This affects the module logger's output only; it does not change the behavior of `log_file` or `logger` on individual samplers.
 
 ### The `logger` parameter
 

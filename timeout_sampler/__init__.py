@@ -6,14 +6,38 @@ import logging
 import os
 import sys
 import time
-import weakref
 from collections.abc import Callable
+from logging.handlers import WatchedFileHandler
 from typing import Any
 
 from simple_logger.logger import get_logger
 
-_env_log_file = os.environ.get("TIMEOUT_SAMPLER_LOG_FILE", "").strip() or None
-LOGGER: logging.Logger = get_logger(name=__name__, filename=_env_log_file)
+_FILE_MAX_BYTES: int = 104857600
+_FILE_BACKUP_COUNT: int = 20
+
+try:
+    from simple_logger.logger import MultiProcessRotatingFileHandler as _RotatingFileHandler
+except ImportError:
+    _RotatingFileHandler = None
+
+
+def _init_module_logger() -> logging.Logger:
+    raw_env_log_file = os.environ.get("TIMEOUT_SAMPLER_LOG_FILE")
+    env_log_file = raw_env_log_file if raw_env_log_file and raw_env_log_file.strip() else None
+    try:
+        return get_logger(name=__name__, filename=env_log_file)
+    except OSError as exc:
+        logging.getLogger(name=__name__).handlers.clear()
+        fallback_logger = get_logger(name=__name__)
+        fallback_logger.warning(
+            msg=(
+                f"Failed to configure TIMEOUT_SAMPLER_LOG_FILE {env_log_file!r}: {exc}; falling back to console logging"
+            )
+        )
+        return fallback_logger
+
+
+LOGGER: logging.Logger = _init_module_logger()
 
 # A filter for matching exceptions: a substring to match against str(exception) or a callable returning True to ignore.
 ExceptionFilter = str | Callable[[Exception], bool]
@@ -29,7 +53,8 @@ def _elapsed_time_log(elapsed_time: float) -> str:
 
 def _create_file_logger(log_file: str) -> tuple[logging.Logger, logging.FileHandler]:
     logger_cls = type(LOGGER)
-    file_logger: logging.Logger = logger_cls(name=__name__, level=LOGGER.level)
+    file_logger: logging.Logger = logger_cls(name=__name__)
+    file_logger.setLevel(level=LOGGER.level)
     formatter = LOGGER.handlers[0].formatter if LOGGER.handlers else None
 
     console_handler = logging.StreamHandler()
@@ -37,7 +62,16 @@ def _create_file_logger(log_file: str) -> tuple[logging.Logger, logging.FileHand
         console_handler.setFormatter(fmt=formatter)
     file_logger.addHandler(hdlr=console_handler)
 
-    file_handler = logging.FileHandler(filename=log_file, mode="a", encoding="utf-8")
+    file_handler: logging.FileHandler
+    if _RotatingFileHandler is not None:
+        file_handler = _RotatingFileHandler(
+            filename=log_file,
+            maxBytes=_FILE_MAX_BYTES,
+            backupCount=_FILE_BACKUP_COUNT,
+            delay=True,
+        )
+    else:
+        file_handler = WatchedFileHandler(filename=log_file, mode="a", encoding="utf-8", delay=True)
     if formatter is not None:
         file_handler.setFormatter(fmt=formatter)
     file_handler.setLevel(level=LOGGER.level)
@@ -190,9 +224,11 @@ class TimeoutSampler:
             exceptions_dict=exceptions_dict if exceptions_dict is not None else {Exception: []}
         )
         self._logger, self._file_handler = self._resolve_logger(log_file=log_file, logger=logger)
-        if self._file_handler is not None:
-            # Unpack positional-only args to satisfy FCN001 without noqa suppression.
-            weakref.finalize(*(self, self._file_handler.close))
+
+    def __del__(self) -> None:
+        file_handler = getattr(self, "_file_handler", None)
+        if file_handler is not None:
+            file_handler.close()
 
     @staticmethod
     def _resolve_logger(
@@ -219,7 +255,11 @@ class TimeoutSampler:
     def _log_success(self, msg: str) -> None:
         success_fn = getattr(self._logger, "success", None)
         if callable(success_fn):
-            success_fn(msg=msg)
+            try:
+                args = (msg,)
+                success_fn(*args)
+            except TypeError:
+                self._logger.info(msg=msg)
         else:
             self._logger.info(msg=msg)
 
@@ -467,7 +507,8 @@ class TimeoutSampler:
                     if filter_item(exp):
                         return True
                 except Exception as filter_error:  # noqa: BLE001
-                    (logger or LOGGER).warning(
+                    active_logger = LOGGER if logger is None else logger
+                    active_logger.warning(
                         msg=(
                             f"Callable filter {filter_item!r} raised {filter_error!r} "
                             f"for {type(exp).__name__}, treating as non-matching"
@@ -592,7 +633,7 @@ def retry(
     def decorator(func: Callable) -> Callable:
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            for sample in TimeoutSampler(
+            sampler = TimeoutSampler(
                 func=func,
                 wait_timeout=wait_timeout,
                 sleep=sleep,
@@ -605,8 +646,9 @@ def retry(
                 func_args=args,
                 log_file=log_file,
                 logger=logger,
-                **kwargs,
-            ):
+            )
+            sampler.func_kwargs = kwargs
+            for sample in sampler:
                 if sample:
                     return sample
 

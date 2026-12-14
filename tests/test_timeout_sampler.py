@@ -869,6 +869,50 @@ class _BytesPathLike(os.PathLike):
         return b"/tmp/bytes-path.log"
 
 
+class _FalsyLogger(logging.Logger):
+    """Falsy logger — truthiness checks must not swap it for the module LOGGER.
+
+    CPython's Logger.callHandlers skips handlers of falsy loggers (`while c:`), so
+    dispatched warnings are captured by overriding .warning() instead of a handler.
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name=name)
+        self.warning_messages: list[str] = []
+
+    def __bool__(self) -> bool:
+        return False
+
+    def warning(self, msg: str, *args: object, **kwargs: object) -> None:
+        self.warning_messages.append(msg)
+
+
+class _MessageParamSuccessLogger(logging.Logger):
+    """Logger whose .success() names its parameter 'message' instead of 'msg'."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name=name)
+        self.success_messages: list[str] = []
+
+    def success(self, message: str) -> None:
+        self.success_messages.append(message)
+
+
+class _ZeroArgSuccessLogger(logging.Logger):
+    """Logger whose .success() takes no arguments — forces the .info() fallback."""
+
+    def success(self) -> None:
+        # Intentionally incompatible arity: calling it with a message raises TypeError.
+        ...
+
+
+class _NameOnlyInitLogger(logging.Logger):
+    """Logger whose __init__ accepts only 'name' — file logger creation must not pass extra kwargs."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name=name)
+
+
 def _raise_value_error() -> NoReturn:
     raise ValueError("value-error-for-log-file-tests")
 
@@ -915,8 +959,15 @@ class TestLoggingSupport:
 
     # ------------------------------------------------ TIMEOUT_SAMPLER_LOG_FILE
 
-    def test_env_var_log_file_creates_file(self, tmp_path: Path) -> None:
-        log_file = tmp_path / "env.log"
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            pytest.param("env.log", id="plain"),
+            pytest.param(" spaced.log ", id="leading_trailing_whitespace"),
+        ],
+    )
+    def test_env_var_log_file_creates_file(self, tmp_path: Path, filename: str) -> None:
+        log_file = tmp_path / filename
         code = textwrap.dedent(
             text="""\
             import timeout_sampler
@@ -931,6 +982,9 @@ class TestLoggingSupport:
         self._run_sampler_subprocess(code=code, tmp_path=tmp_path, env_log_file=str(log_file))
 
         assert log_file.exists()
+        if filename != filename.strip():
+            # Leading/trailing whitespace is part of the filename — nothing normalized away.
+            assert not (tmp_path / filename.strip()).exists()
         content = log_file.read_text(encoding="utf-8")
         assert "Waiting for" in content
         assert "succeeded after" in content
@@ -965,6 +1019,32 @@ class TestLoggingSupport:
 
         assert "HAS_FILE_HANDLER=False" in result.stdout
         assert list(tmp_path.iterdir()) == []
+
+    def test_env_var_unwritable_path_falls_back_to_console(self, tmp_path: Path) -> None:
+        env_log_file = tmp_path / "missing_dir" / "env.log"
+        code = textwrap.dedent(
+            text="""\
+            import timeout_sampler
+
+            handler_count = len(timeout_sampler.LOGGER.handlers)
+            handler_types = [type(handler).__name__ for handler in timeout_sampler.LOGGER.handlers]
+            print(f"HANDLER_COUNT={handler_count}")
+            print(f"HANDLER_TYPES={handler_types}")
+            for sample in timeout_sampler.TimeoutSampler(
+                wait_timeout=1, sleep=0, func=lambda: True, print_func_log=False
+            ):
+                if sample:
+                    break
+            print("SAMPLER_DONE=1")
+            """
+        )
+        result = self._run_sampler_subprocess(code=code, tmp_path=tmp_path, env_log_file=str(env_log_file))
+
+        assert "HANDLER_COUNT=1" in result.stdout
+        assert "HANDLER_TYPES=['StreamHandler']" in result.stdout
+        assert "falling back to console logging" in result.stderr
+        assert "SAMPLER_DONE=1" in result.stdout
+        assert not env_log_file.exists()
 
     # ------------------------------------------------------- log_file argument
 
@@ -1056,6 +1136,47 @@ class TestLoggingSupport:
             _run_until_timeout()
 
         assert sampler._file_handler.stream is None
+
+    @pytest.mark.parametrize(
+        "rel_path",
+        [
+            pytest.param("lazy.log", id="existing_parent_dir"),
+            pytest.param("missing_dir/lazy.log", id="missing_parent_dir"),
+        ],
+    )
+    def test_log_file_opened_lazily(self, tmp_path: Path, rel_path: str) -> None:
+        sampler = TimeoutSampler(
+            wait_timeout=1,
+            sleep=0,
+            func=lambda: True,
+            print_log=False,
+            log_file=tmp_path / rel_path,
+        )
+
+        assert sampler._file_handler is not None
+        assert sampler._file_handler.stream is None
+        assert not (tmp_path / rel_path).exists()
+
+    def test_log_file_external_rotation_reopens_file(self, tmp_path: Path) -> None:
+        log_path = tmp_path / "active.log"
+        rotated_path = tmp_path / "rotated.log"
+        sampler = TimeoutSampler(
+            wait_timeout=1,
+            sleep=0,
+            func=lambda: True,
+            print_func_log=False,
+            log_file=log_path,
+        )
+
+        iterator = iter(sampler)
+        assert next(iterator)  # Startup line is flushed to the active file.
+        os.replace(src=log_path, dst=rotated_path)  # External rotation (logrotate-style rename)
+        iterator.close()  # Success outcome is logged after the rotation.
+
+        assert "Waiting for" in rotated_path.read_text(encoding="utf-8")
+        active_content = log_path.read_text(encoding="utf-8")
+        assert "succeeded after" in active_content
+        assert "Waiting for" not in active_content
 
     def test_iterating_same_sampler_twice_appends_and_closes(self, tmp_path: Path) -> None:
         log_file = tmp_path / "twice.log"
@@ -1246,6 +1367,33 @@ class TestLoggingSupport:
         warning_messages = self._messages_at_level(handler=handler, level=logging.WARNING)
         assert any("Callable filter" in msg for msg in warning_messages)
 
+    def test_falsy_custom_logger_receives_callable_filter_warning(self) -> None:
+        falsy_logger = _FalsyLogger(name="test_falsy_logger")
+        assert not falsy_logger
+
+        def _run_until_error() -> None:
+            for _ in TimeoutSampler(
+                wait_timeout=0.2,
+                sleep=0,
+                func=self._raise_status_error,
+                exceptions_dict={StatusError: [lambda exc: exc.missing_attribute >= 500]},
+                print_log=False,
+                logger=falsy_logger,
+                status=502,
+            ):
+                continue
+
+        module_handler = _ListHandler()
+        timeout_sampler.LOGGER.addHandler(hdlr=module_handler)
+        try:
+            with pytest.raises(TimeoutExpiredError):
+                _run_until_error()
+
+            assert any("Callable filter" in msg for msg in falsy_logger.warning_messages)
+            assert not [record for record in module_handler.records if "Callable filter" in record.getMessage()]
+        finally:
+            timeout_sampler.LOGGER.removeHandler(hdlr=module_handler)
+
     def test_custom_logger_logs_redaction_warning_on_circular_reference(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -1272,23 +1420,91 @@ class TestLoggingSupport:
         assert any("circular reference" in msg for msg in warning_messages)
 
     def test_simple_logger_instance_success_level(self) -> None:
-        simple_logger_instance = get_logger(name="test_simple_logger_success")
+        sl_logger = get_logger(name="test_simple_logger_success")
         handler = _ListHandler()
-        simple_logger_instance.addHandler(hdlr=handler)
+        sl_logger.addHandler(hdlr=handler)
+        try:
+            for sample in TimeoutSampler(
+                wait_timeout=1,
+                sleep=0,
+                func=lambda: True,
+                print_func_log=False,
+                logger=sl_logger,
+            ):
+                if sample:
+                    break
+
+            assert SUCCESS == 32
+            success_messages = self._messages_at_level(handler=handler, level=SUCCESS)
+            assert any("succeeded after" in msg for msg in success_messages)
+        finally:
+            # get_logger() caches instances: drop our handler so repeated runs in the same
+            # process never accumulate stale handlers/records.
+            sl_logger.removeHandler(hdlr=handler)
+
+    def test_custom_logger_success_param_named_message(self) -> None:
+        custom_logger = _MessageParamSuccessLogger(name="test_success_message_param")
+        handler = _ListHandler()
+        custom_logger.addHandler(hdlr=handler)
 
         for sample in TimeoutSampler(
             wait_timeout=1,
             sleep=0,
             func=lambda: True,
             print_func_log=False,
-            logger=simple_logger_instance,
+            logger=custom_logger,
         ):
             if sample:
                 break
 
-        assert SUCCESS == 32
-        success_messages = self._messages_at_level(handler=handler, level=SUCCESS)
-        assert any("succeeded after" in msg for msg in success_messages)
+        assert any("succeeded after" in msg for msg in custom_logger.success_messages)
+        # .success() handled the message — the .info() fallback never fired.
+        info_messages = self._messages_at_level(handler=handler, level=logging.INFO)
+        assert not [msg for msg in info_messages if "succeeded after" in msg]
+
+    def test_incompatible_success_signature_falls_back_to_info(self) -> None:
+        custom_logger = _ZeroArgSuccessLogger(name="test_zero_arg_success")
+        handler = _ListHandler()
+        custom_logger.addHandler(hdlr=handler)
+
+        for sample in TimeoutSampler(
+            wait_timeout=1,
+            sleep=0,
+            func=lambda: True,
+            print_func_log=False,
+            logger=custom_logger,
+        ):
+            if sample:
+                break
+
+        info_messages = self._messages_at_level(handler=handler, level=logging.INFO)
+        assert any("succeeded after" in msg for msg in info_messages)
+
+    def test_name_only_init_logger_subclass_writes_log_file(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        log_file = tmp_path / "name-only-init.log"
+        monkeypatch.setattr(
+            timeout_sampler,
+            "LOGGER",
+            _NameOnlyInitLogger(name="test_name_only_logger"),
+        )
+
+        for sample in TimeoutSampler(
+            wait_timeout=1,
+            sleep=0,
+            func=lambda: True,
+            print_func_log=False,
+            log_file=log_file,
+        ):
+            if sample:
+                break
+
+        content = log_file.read_text(encoding="utf-8")
+        assert "Waiting for" in content
+        assert "succeeded after" in content
 
     def test_retry_decorator_with_custom_logger(self) -> None:
         stdlib_logger, handler = self._make_stdlib_logger(name="test_stdlib_retry")
@@ -1301,6 +1517,28 @@ class TestLoggingSupport:
 
         info_messages = self._messages_at_level(handler=handler, level=logging.INFO)
         assert any("succeeded after" in msg for msg in info_messages)
+
+    def test_retry_forwards_logger_and_log_file_kwargs_to_func(self) -> None:
+        @retry(wait_timeout=1, sleep=0, print_log=False)
+        def fn(logger: str | None = None, log_file: str | None = None) -> tuple[str | None, str | None]:
+            return (logger, log_file)
+
+        # Call-site logger/log_file kwargs belong to func — the decorator must not consume them.
+        assert fn(logger="app-logger", log_file="app.log") == ("app-logger", "app.log")
+
+    def test_retry_log_file_does_not_shadow_call_log_file_kwarg(self, tmp_path: Path) -> None:
+        sampler_log = tmp_path / "sampler.log"
+
+        @retry(wait_timeout=1, sleep=0, print_func_log=False, log_file=sampler_log)
+        def fn(log_file: str | None = None) -> str | None:
+            return log_file
+
+        assert fn(log_file="target.log") == "target.log"
+        assert not (tmp_path / "target.log").exists()
+
+        content = sampler_log.read_text(encoding="utf-8")
+        assert "Waiting for" in content
+        assert "succeeded after" in content
 
     # ------------------------------------------------------ __init__ validation
 

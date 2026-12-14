@@ -46,6 +46,10 @@ TimeoutSampler(
 
 > **Note:** `log_file` and `logger` are mutually exclusive. Passing both raises `ValueError` at initialization time.
 
+> **Note:** `log_file` and `logger` are reserved by `TimeoutSampler.__init__` and are not forwarded to `func`. If `func` itself accepts a `log_file` or `logger` keyword argument, wrap it with `functools.partial` so the value reaches `func`. The `@retry` decorator has no such collision — it forwards call-time keyword arguments directly to the decorated function.
+
+> **Note:** `log_file` is opened lazily on the first log write, closed when iteration finishes, and reopened automatically if the file is rotated externally.
+
 > **Note:** When `exceptions_dict` is omitted (or `None`), it defaults to `{Exception: []}`, which silently ignores **all** exceptions raised inside `func` until the timeout expires. Pass an explicit empty dict `{}` to re-raise every exception immediately.
 
 
