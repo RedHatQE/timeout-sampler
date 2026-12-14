@@ -20,6 +20,8 @@ TimeoutSampler(
     sensitive_keys: frozenset[str] | set[str] | None = None,
     log_context: str = "",
     func_args: tuple[Any, ...] | None = None,
+    log_file: str | os.PathLike[str] | None = None,
+    logger: logging.Logger | None = None,
     **func_kwargs: Any,
 )
 ```
@@ -38,7 +40,15 @@ TimeoutSampler(
 | `sensitive_keys` | `frozenset[str] \| set[str] \| None` | `None` | Additional keys to redact from logged kwargs (case-insensitive exact match). Merged with the built-in default sensitive keys. See [Sensitive Key Redaction](#sensitive-key-redaction). |
 | `log_context` | `str` | `""` | Outcome label used in the final log line for success, non-retried exception, or timeout. When empty, the label defaults to `Function: module.function`. Retries are not logged. |
 | `func_args` | `tuple[Any, ...] \| None` | `None` | Positional arguments forwarded to `func`. Stored as an empty tuple when `None`. |
+| `log_file` | `str \| os.PathLike[str] \| None` | `None` | Write sampler logs to this file path in addition to console output. Accepts `str` or `pathlib.Path`. Each sampler uses an isolated logger, and the file handler is closed when iteration finishes. Empty or whitespace-only values raise `ValueError`; invalid types raise `TypeError`. |
+| `logger` | `logging.Logger \| None` | `None` | Route all sampler logs through a caller-provided `logging.Logger`. Stdlib loggers without a `.success()` method fall back to `.info()` for success outcomes. Values that are not `logging.Logger` instances raise `TypeError`. |
 | `**func_kwargs` | `Any` | — | Keyword arguments forwarded to `func`. |
+
+> **Note:** `log_file` and `logger` are mutually exclusive. Passing both raises `ValueError` at initialization time.
+
+> **Note:** `log_file` and `logger` are reserved by `TimeoutSampler.__init__` and are not forwarded to `func`. If `func` itself accepts a `log_file` or `logger` keyword argument, wrap it with `functools.partial` so the value reaches `func`. The `@retry` decorator has no such collision — it forwards call-time keyword arguments directly to the decorated function.
+
+> **Note:** `log_file` is opened when iteration starts (not at construction), closes when iteration finishes, reopens automatically if rotated externally, and logs a warning and continues polling if opening fails.
 
 > **Note:** When `exceptions_dict` is omitted (or `None`), it defaults to `{Exception: []}`, which silently ignores **all** exceptions raised inside `func` until the timeout expires. Pass an explicit empty dict `{}` to re-raise every exception immediately.
 
@@ -372,7 +382,7 @@ Redaction traverses dicts, lists, and tuples recursively up to 20 levels deep. D
 
 ## Logging Behavior
 
-Logging is emitted via `simple_logger` at `INFO` level.
+By default, logs are emitted via `simple_logger` at `INFO` level. Set the `TIMEOUT_SAMPLER_LOG_FILE` environment variable before importing `timeout-sampler` to give the module logger a default file destination; empty or whitespace-only values are treated as unset. Pass `log_file` to write a specific sampler's logs to a file in addition to the console, or `logger` to route them through your own `logging.Logger`. The two parameters are mutually exclusive; passing both raises `ValueError`.
 
 | Flag | Default | Effect when `True` |
 |---|---|---|

@@ -156,6 +156,42 @@ for sample in TimeoutSampler(
 # On timeout with no exception (falsy returns): "… timed out after 60.0 [0:01:00]."
 
 
+# Write sampler logs to a file in addition to the console.
+# log_file accepts str or pathlib.Path. Empty or whitespace-only values raise ValueError.
+for sample in TimeoutSampler(
+    wait_timeout=60,
+    sleep=1,
+    func=wait_for_ssh,
+    host="my-vm",
+    log_file="/var/log/timeout-sampler.log",
+):
+    if sample:
+        break
+# Each sampler gets an isolated logger, so concurrent samplers don't cross-talk.
+# The file handler closes when iteration finishes.
+
+# To give the module logger a default log file, set an environment variable before
+# importing timeout-sampler. Empty or whitespace-only values create no file.
+#   export TIMEOUT_SAMPLER_LOG_FILE=/var/log/timeout-sampler.log
+
+# Route sampler logs through your own logger instead. Any logging.Logger works,
+# including stdlib loggers. log_file and logger are mutually exclusive,
+# passing both raises ValueError.
+import logging
+
+my_logger = logging.getLogger("myapp.polling")
+
+for sample in TimeoutSampler(
+    wait_timeout=60,
+    sleep=1,
+    func=wait_for_ssh,
+    host="my-vm",
+    logger=my_logger,
+):
+    if sample:
+        break
+
+
 # Use as decorator. (Any argument that TimeoutSampler accepts will be passed to the decorated function)
 from timeout_sampler import retry
 
@@ -163,6 +199,17 @@ from timeout_sampler import retry
 @retry(wait_timeout=60, sleep=1, log_context="SSH connectivity to my-vm", exceptions_dict={ConnectionError: []})
 def wait_for_ssh(host):
     return check_ssh(host)  # truthy when SSH is up; raises ConnectionError otherwise
+
+
+# log_file and logger also work with @retry:
+@retry(wait_timeout=60, sleep=1, log_file="/var/log/timeout-sampler.log")
+def wait_for_ssh_logged(host):
+    return check_ssh(host)
+
+
+@retry(wait_timeout=60, sleep=1, logger=my_logger)
+def wait_for_ssh_custom_logger(host):
+    return check_ssh(host)
 
 
 @retry(wait_timeout=60, sleep=1)
