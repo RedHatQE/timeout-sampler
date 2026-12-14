@@ -16,7 +16,7 @@ from typing import NoReturn
 from unittest.mock import MagicMock
 
 import pytest
-from simple_logger.logger import LOGGERS, SUCCESS, get_logger
+from simple_logger.logger import LOGGERS, SUCCESS, RedactingFilter, get_logger
 
 import timeout_sampler
 from timeout_sampler import ExceptionsDict, TimeoutExpiredError, TimeoutSampler, retry
@@ -1317,6 +1317,18 @@ class _DenyAllFilter(logging.Filter):
         return False
 
 
+class _PositionalOnlyHandleHandler(logging.Handler):
+    """Handler whose .handle() names its positional-only parameter 'rec' — not 'record'."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def handle(self, rec: logging.LogRecord, /) -> bool:
+        self.records.append(rec)
+        return True
+
+
 def _raise_value_error() -> NoReturn:
     raise ValueError("value-error-for-log-file-tests")
 
@@ -1365,10 +1377,6 @@ class TestLoggingSupport:
 
         monkeypatch.setattr(timeout_sampler, "_IterFileLogger", _SpyIterFileLogger)
         return created
-
-    @staticmethod
-    def _has_file_handlers(logger: logging.Logger) -> bool:
-        return any(isinstance(handler, logging.FileHandler) for handler in logger.handlers)
 
     @staticmethod
     def _run_sampler_subprocess(
@@ -1593,6 +1601,7 @@ class TestLoggingSupport:
     ) -> None:
         log_file = tmp_path / "closed.log"
         opened_handlers = self._spy_open_file_handlers(monkeypatch=monkeypatch)
+        created_loggers = self._spy_iter_file_loggers(monkeypatch=monkeypatch)
         sampler = TimeoutSampler(
             wait_timeout=1,
             sleep=0,
@@ -1605,12 +1614,14 @@ class TestLoggingSupport:
                 break
 
         assert len(opened_handlers) == 1
+        assert len(created_loggers) == 1
         assert opened_handlers[0].stream is None
-        assert opened_handlers[0] not in sampler._logger.handlers
+        assert created_loggers[0]._file_handler is None
 
     def test_file_handler_closed_after_timeout(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         log_file = tmp_path / "closed-timeout.log"
         opened_handlers = self._spy_open_file_handlers(monkeypatch=monkeypatch)
+        created_loggers = self._spy_iter_file_loggers(monkeypatch=monkeypatch)
         sampler = TimeoutSampler(
             wait_timeout=0.2,
             sleep=0,
@@ -1627,8 +1638,9 @@ class TestLoggingSupport:
             _run_until_timeout()
 
         assert len(opened_handlers) == 1
+        assert len(created_loggers) == 1
         assert opened_handlers[0].stream is None
-        assert opened_handlers[0] not in sampler._logger.handlers
+        assert created_loggers[0]._file_handler is None
 
     @pytest.mark.parametrize(
         "rel_path, open_fails",
@@ -1705,6 +1717,7 @@ class TestLoggingSupport:
     ) -> None:
         log_file = tmp_path / "twice.log"
         opened_handlers = self._spy_open_file_handlers(monkeypatch=monkeypatch)
+        created_loggers = self._spy_iter_file_loggers(monkeypatch=monkeypatch)
         sampler = TimeoutSampler(
             wait_timeout=1,
             sleep=0,
@@ -1717,9 +1730,10 @@ class TestLoggingSupport:
                 if sample:
                     break
             assert all(handler.stream is None for handler in opened_handlers)
-            assert all(handler not in sampler._logger.handlers for handler in opened_handlers)
+            assert all(iter_logger._file_handler is None for iter_logger in created_loggers)
 
         assert len(opened_handlers) == 2
+        assert len(created_loggers) == 2
         content = log_file.read_text(encoding="utf-8")
         assert content.count("Waiting for") == 2
         assert content.count("succeeded after") == 2
@@ -1808,10 +1822,7 @@ class TestLoggingSupport:
         assert len(created_loggers) == 2
         assert len(opened_handlers) == 2
         assert all(handler.stream is None for handler in opened_handlers)
-        assert all(
-            iter_logger._file_logger is None or not self._has_file_handlers(logger=iter_logger._file_logger)
-            for iter_logger in created_loggers
-        )
+        assert all(iter_logger._file_handler is None for iter_logger in created_loggers)
         content = log_file.read_text(encoding="utf-8")
         assert content.count("Waiting for") == 2
         assert content.count("succeeded after") == 2
@@ -2483,7 +2494,7 @@ class TestLoggingSupport:
         assert "Waiting for" in content
         assert "succeeded after" in content
 
-    def test_logger_level_filter_gates_console_not_file(self, tmp_path: Path) -> None:
+    def test_logger_level_filter_applied_to_console_and_file(self, tmp_path: Path) -> None:
         log_path = tmp_path / "deny-all.log"
         deny_all = _DenyAllFilter()
         console_handler = _ListHandler()
@@ -2504,11 +2515,187 @@ class TestLoggingSupport:
             timeout_sampler.LOGGER.removeFilter(filter=deny_all)
             timeout_sampler.LOGGER.removeHandler(hdlr=console_handler)
 
-        # A logger-level filter returning False gates the console chain; the file still writes.
+        # A logger-level filter returning False gates the console chain AND the file records.
         assert console_records == []
+        content = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+        assert "Waiting for" not in content
+        assert "succeeded after" not in content
+
+    def test_redacting_filter_masks_credentials_in_console_and_file(self, tmp_path: Path) -> None:
+        log_path = tmp_path / "redact.log"
+        console_handler = _ListHandler()
+        redacting_filter = RedactingFilter(patterns=["password", "token"])
+        timeout_sampler.LOGGER.addHandler(hdlr=console_handler)
+        timeout_sampler.LOGGER.addFilter(filter=redacting_filter)
+
+        def _raise_credential_error() -> NoReturn:
+            raise ValueError("auth failed with password=supersecret123")  # pragma: allowlist secret
+
+        def _run_until_timeout() -> None:
+            for _ in TimeoutSampler(
+                wait_timeout=0.2,
+                sleep=0,
+                func=_raise_credential_error,
+                print_func_log=False,
+                log_file=log_path,
+            ):
+                continue
+
+        try:
+            with pytest.raises(TimeoutExpiredError):
+                _run_until_timeout()
+            console_text = "\n".join(record.getMessage() for record in console_handler.records)
+        finally:
+            timeout_sampler.LOGGER.removeFilter(filter=redacting_filter)
+            timeout_sampler.LOGGER.removeHandler(hdlr=console_handler)
+
+        file_text = log_path.read_text(encoding="utf-8")
+        for text, label in ((console_text, "console"), (file_text, "file")):
+            assert "*****" in text, f"Credentials should be masked in {label} output"
+            assert "supersecret123" not in text, (
+                f"Raw credentials must not appear in {label} output"
+            )  # pragma: allowlist secret
+        assert "timed out after" in file_text
+
+    def test_custom_handler_positional_only_handle_param(self, tmp_path: Path) -> None:
+        log_path = tmp_path / "positional-only.log"
+        custom_handler = _PositionalOnlyHandleHandler()
+        timeout_sampler.LOGGER.addHandler(hdlr=custom_handler)
+        try:
+            for sample in TimeoutSampler(
+                wait_timeout=1,
+                sleep=0,
+                func=lambda: True,
+                print_func_log=False,
+                log_file=log_path,
+            ):
+                if sample:
+                    break
+            captured = list(custom_handler.records)
+        finally:
+            timeout_sampler.LOGGER.removeHandler(hdlr=custom_handler)
+
+        # .handle(record) is passed positionally: a positional-only 'rec' parameter must not raise TypeError.
+        messages = [record.getMessage() for record in captured]
+        assert any("Waiting for" in msg for msg in messages)
+        assert any("succeeded after" in msg for msg in messages)
+        assert "succeeded after" in log_path.read_text(encoding="utf-8")
+
+    def test_logging_disable_mid_poll_stops_file_writes(self, tmp_path: Path) -> None:
+        log_path = tmp_path / "mute.log"
+        iterator = iter(
+            TimeoutSampler(
+                wait_timeout=2,
+                sleep=0,
+                func=lambda: True,
+                print_func_log=False,
+                log_file=log_path,
+                log_context="mute-test",
+            )
+        )
+        assert next(iterator)  # Startup line is flushed before logging.disable() takes effect.
+        try:
+            logging.disable(level=logging.CRITICAL)
+            iterator.close()
+        finally:
+            logging.disable(level=logging.NOTSET)
+
         content = log_path.read_text(encoding="utf-8")
         assert "Waiting for" in content
-        assert "succeeded after" in content
+        assert "mute-test succeeded after" not in content
+
+    @pytest.mark.parametrize(
+        "rel_path",
+        [
+            pytest.param("source-loc.log", id="normal_success"),
+            pytest.param("missing_dir/source-loc.log", id="file_open_failure"),
+        ],
+    )
+    def test_console_records_carry_real_source_location(self, tmp_path: Path, rel_path: str) -> None:
+        console_handler = _ListHandler()
+        timeout_sampler.LOGGER.addHandler(hdlr=console_handler)
+        log_path = tmp_path / rel_path
+        try:
+            for sample in TimeoutSampler(
+                wait_timeout=1,
+                sleep=0,
+                func=lambda: True,
+                print_func_log=False,
+                log_file=log_path,
+            ):
+                if sample:
+                    break
+            captured = list(console_handler.records)
+        finally:
+            timeout_sampler.LOGGER.removeHandler(hdlr=console_handler)
+
+        assert captured
+        for record in captured:
+            # Real caller info from timeout_sampler, not the findCaller fallback.
+            assert record.pathname.endswith("timeout_sampler/__init__.py")
+            assert record.pathname != "(unknown file)"
+            assert record.lineno > 0
+            assert record.funcName == "__iter__"
+
+    def test_root_file_handler_same_path_does_not_duplicate_file_logs(self, tmp_path: Path) -> None:
+        log_path = tmp_path / "dedup.log"
+        root_file_handler = logging.FileHandler(filename=log_path, mode="a", encoding="utf-8")
+        root = logging.getLogger()
+        root.addHandler(hdlr=root_file_handler)
+        original_propagate = timeout_sampler.LOGGER.propagate
+        timeout_sampler.LOGGER.propagate = True
+        try:
+            for sample in TimeoutSampler(
+                wait_timeout=1,
+                sleep=0,
+                func=lambda: True,
+                print_func_log=False,
+                log_file=log_path,
+                log_context="dedup-test",
+            ):
+                if sample:
+                    break
+        finally:
+            timeout_sampler.LOGGER.propagate = original_propagate
+            root.removeHandler(hdlr=root_file_handler)
+            root_file_handler.close()
+
+        content = log_path.read_text(encoding="utf-8")
+        assert content.count("Waiting for") == 1
+        assert content.count("dedup-test succeeded after") == 1
+
+    def test_last_resort_receives_file_open_failure_warning(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        log_path = tmp_path / "missing_dir" / "out.log"
+        original_handlers = list(timeout_sampler.LOGGER.handlers)
+        original_propagate = timeout_sampler.LOGGER.propagate
+        last_resort_handler = _ListHandler()
+        last_resort_handler.setLevel(level=logging.WARNING)
+        for handler in original_handlers:
+            timeout_sampler.LOGGER.removeHandler(hdlr=handler)
+        timeout_sampler.LOGGER.propagate = False
+        monkeypatch.setattr(logging, "lastResort", last_resort_handler)
+        try:
+            for sample in TimeoutSampler(
+                wait_timeout=1,
+                sleep=0,
+                func=lambda: True,
+                print_func_log=False,
+                log_file=log_path,
+            ):
+                if sample:
+                    break
+            captured = list(last_resort_handler.records)
+        finally:
+            timeout_sampler.LOGGER.propagate = original_propagate
+            for handler in original_handlers:
+                timeout_sampler.LOGGER.addHandler(hdlr=handler)
+
+        # No handlers on LOGGER: the file-open failure warning falls through to logging.lastResort.
+        assert any("Failed to open log_file" in record.getMessage() for record in captured)
 
     def test_propagate_true_delivers_records_to_root_handlers(self, tmp_path: Path) -> None:
         log_path = tmp_path / "missing_dir" / "propagate.log"
