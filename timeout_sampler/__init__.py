@@ -65,16 +65,103 @@ class _SafeWatchedFileHandler(WatchedFileHandler):
             self.handleError(record=record)
 
 
-def _create_file_logger() -> logging.Logger:
-    file_logger: logging.Logger = type(LOGGER)(name=__name__)
-    # Assign level directly on the brand-new unregistered logger to avoid
-    # Logger.setLevel() invalidating the shared logging manager cache.
-    file_logger.level = LOGGER.level
-    for handler in LOGGER.handlers:
-        if not isinstance(handler, logging.FileHandler):
-            file_logger.addHandler(hdlr=handler)
-    file_logger.propagate = False
-    return file_logger
+def _emit_to_console_handlers(level: int, msg: str) -> None:
+    if LOGGER.disabled or not LOGGER.isEnabledFor(level=level):
+        return
+    record = LOGGER.makeRecord(
+        name=LOGGER.name,
+        level=level,
+        fn="(unknown file)",
+        lno=0,
+        msg=msg,
+        args=(),
+        exc_info=None,
+    )
+    filtered = LOGGER.filter(record=record)
+    if not filtered:
+        return
+    if isinstance(filtered, logging.LogRecord):
+        record = filtered
+    current: logging.Logger | None = LOGGER
+    while current is not None:
+        for handler in list(current.handlers):
+            if current is LOGGER and isinstance(handler, logging.FileHandler):
+                continue
+            if record.levelno >= handler.level:
+                handler.handle(record=record)
+        current = current.parent if current.propagate else None
+
+
+def _call_success(target_logger: logging.Logger | _IterFileLogger, msg: str) -> None:
+    if isinstance(target_logger, _IterFileLogger):
+        target_logger.success(msg=msg)
+        return
+    success_fn = getattr(target_logger, "success", None)
+    if callable(success_fn):
+        try:
+            sig = inspect.signature(obj=success_fn)
+        except (TypeError, ValueError):
+            sig = None
+
+        if sig is not None:
+            bind_args = (msg,)
+            try:
+                bound = sig.bind(*bind_args)
+            except TypeError:
+                try:
+                    bound = sig.bind(msg=msg)
+                except TypeError:
+                    target_logger.info(msg=msg)
+                    return
+            success_fn(*bound.args, **bound.kwargs)
+            return
+
+        args = (msg,)
+        success_fn(*args)
+        return
+
+    target_logger.info(msg=msg)
+
+
+class _IterFileLogger:
+    """Per-iteration logger writing clean records to an isolated file handler and LOGGER's console chain."""
+
+    def __init__(self, file_handler: logging.FileHandler | None) -> None:
+        self._file_logger: logging.Logger | None = None
+        if file_handler is not None:
+            file_logger: logging.Logger = type(LOGGER)(name=__name__)
+            # Assign level directly on the brand-new unregistered logger to avoid
+            # Logger.setLevel() invalidating the shared logging manager cache.
+            file_logger.level = LOGGER.level
+            file_logger.addHandler(hdlr=file_handler)
+            file_logger.propagate = False
+            self._file_logger = file_logger
+
+    def info(self, msg: str) -> None:
+        if self._file_logger is not None:
+            self._file_logger.info(msg=msg)
+        _emit_to_console_handlers(level=logging.INFO, msg=msg)
+
+    def warning(self, msg: str) -> None:
+        if self._file_logger is not None:
+            self._file_logger.warning(msg=msg)
+        _emit_to_console_handlers(level=logging.WARNING, msg=msg)
+
+    def error(self, msg: str) -> None:
+        if self._file_logger is not None:
+            self._file_logger.error(msg=msg)
+        _emit_to_console_handlers(level=logging.ERROR, msg=msg)
+
+    def success(self, msg: str) -> None:
+        if self._file_logger is not None:
+            _call_success(target_logger=self._file_logger, msg=msg)
+        success_level = logging.getLevelName(level="SUCCESS")
+        console_level = (
+            success_level
+            if callable(getattr(LOGGER, "success", None)) and isinstance(success_level, int)
+            else logging.INFO
+        )
+        _emit_to_console_handlers(level=console_level, msg=msg)
 
 
 def _open_file_handler(log_file: str) -> logging.FileHandler:
@@ -184,8 +271,8 @@ class TimeoutSampler:
             default logger. Mutually exclusive with ``log_file``.
 
     Raises:
-        ValueError: If both ``log_file`` and ``logger`` are provided, or if ``log_file`` is empty
-            or whitespace.
+        ValueError: If both ``log_file`` and ``logger`` are provided, or if ``log_file`` is empty,
+            whitespace, or contains a NUL character.
         TypeError: If ``sensitive_keys``, ``exceptions_dict``, ``log_file``, or ``logger`` has
             an invalid type.
     """
@@ -256,37 +343,13 @@ class TimeoutSampler:
             log_file_path = os.fspath(path=log_file)
             if not isinstance(log_file_path, str):
                 raise TypeError(f"log_file must represent a string path, got {type(log_file_path).__name__}")
-            if not log_file_path.strip():
-                raise ValueError("log_file must not be empty or whitespace")
-            return _create_file_logger(), log_file_path
+            if not log_file_path.strip() or "\x00" in log_file_path:
+                raise ValueError("log_file must be a non-empty path without NUL characters")
+            return LOGGER, log_file_path
         return LOGGER, None
 
-    def _log_success(self, msg: str) -> None:
-        success_fn = getattr(self._logger, "success", None)
-        if callable(success_fn):
-            try:
-                sig = inspect.signature(obj=success_fn)
-            except (TypeError, ValueError):
-                sig = None
-
-            if sig is not None:
-                bind_args = (msg,)
-                try:
-                    bound = sig.bind(*bind_args)
-                except TypeError:
-                    try:
-                        bound = sig.bind(msg=msg)
-                    except TypeError:
-                        self._logger.info(msg=msg)
-                        return
-                success_fn(*bound.args, **bound.kwargs)
-                return
-
-            args = (msg,)
-            success_fn(*args)
-            return
-
-        self._logger.info(msg=msg)
+    def _log_success(self, msg: str, logger: logging.Logger | _IterFileLogger | None = None) -> None:
+        _call_success(target_logger=self._logger if logger is None else logger, msg=msg)
 
     @staticmethod
     def _validate_exceptions_dict(exceptions_dict: ExceptionsDict) -> ExceptionsDict:
@@ -437,15 +500,16 @@ class TimeoutSampler:
             TimeoutExpiredError: if `func` takes longer than `wait_timeout` seconds to return a value
         """
         file_handler: logging.FileHandler | None = None
+        active_logger: logging.Logger | _IterFileLogger = self._logger
         if self._log_file is not None:
             try:
                 file_handler = _open_file_handler(log_file=self._log_file)
-            except OSError as exc:
-                self._logger.warning(
-                    msg=f"Failed to open log_file {self._log_file!r}: {exc}; continuing without file logging"
+            except (OSError, ValueError) as exc:
+                _emit_to_console_handlers(
+                    level=logging.WARNING,
+                    msg=f"Failed to open log_file {self._log_file!r}: {exc}; continuing without file logging",
                 )
-            else:
-                self._logger.addHandler(hdlr=file_handler)
+            active_logger = _IterFileLogger(file_handler=file_handler)
         try:
             timeout_watch = TimeoutWatch(timeout=self.wait_timeout)
             if self.print_log:
@@ -458,7 +522,7 @@ class TimeoutSampler:
                 if self.print_func_log:
                     log += f" ({self._func_log})"
 
-                self._logger.info(msg=log)
+                active_logger.info(msg=log)
 
             last_exp = None
             elapsed_time = None
@@ -473,7 +537,7 @@ class TimeoutSampler:
                     last_exp = exp
                     elapsed_time = self.wait_timeout - timeout_watch.remaining_time()
 
-                    if not self._should_ignore_exception(exp=last_exp):
+                    if not self._should_ignore_exception(exp=last_exp, logger=active_logger):
                         raise TimeoutExpiredError(
                             self._get_exception_log(exp=last_exp),
                             last_exp=last_exp,
@@ -486,15 +550,18 @@ class TimeoutSampler:
                 finally:
                     if self.print_log and elapsed_time is not None:
                         if sys.exc_info()[0] is GeneratorExit:
-                            self._log_success(msg=self._outcome_log(elapsed_time=elapsed_time, outcome="succeeded"))
+                            self._log_success(
+                                msg=self._outcome_log(elapsed_time=elapsed_time, outcome="succeeded"),
+                                logger=active_logger,
+                            )
                         else:
-                            self._logger.error(
+                            active_logger.error(
                                 msg=self._outcome_log(elapsed_time=elapsed_time, outcome="failed", last_exp=last_exp)
                             )
 
             timeout_elapsed = self.wait_timeout - timeout_watch.remaining_time()
             if self.print_log:
-                self._logger.error(
+                active_logger.error(
                     msg=self._outcome_log(elapsed_time=timeout_elapsed, outcome="timed out", last_exp=last_exp)
                 )
             timeout_error = TimeoutExpiredError(
@@ -508,14 +575,18 @@ class TimeoutSampler:
             raise timeout_error from last_exp
         finally:
             if file_handler is not None:
-                self._logger.removeHandler(hdlr=file_handler)
-                file_handler.close()
+                if isinstance(active_logger, _IterFileLogger) and active_logger._file_logger is not None:
+                    active_logger._file_logger.removeHandler(hdlr=file_handler)
+                try:
+                    file_handler.close()
+                except OSError:
+                    pass
 
     @staticmethod
     def _is_exception_matched(
         exp: Exception,
         exception_filters: list[ExceptionFilter],
-        logger: logging.Logger | None = None,
+        logger: logging.Logger | _IterFileLogger | None = None,
     ) -> bool:
         """
         Verify whether exception should be ignored during retry.
@@ -527,7 +598,7 @@ class TimeoutSampler:
                 or callables that receive the exception and return a truthy value to ignore.
                 Callables must accept exactly one positional argument (the exception instance).
                 Zero-arg or multi-arg callables will raise at runtime and be treated as non-matching.
-            logger (logging.Logger | None): Logger used for callable filter warnings.
+            logger (logging.Logger | _IterFileLogger | None): Logger used for callable filter warnings.
                 Defaults to the module ``LOGGER``.
 
         Returns:
@@ -558,12 +629,13 @@ class TimeoutSampler:
                     return True
         return False
 
-    def _should_ignore_exception(self, exp: Exception) -> bool:
+    def _should_ignore_exception(self, exp: Exception, logger: logging.Logger | _IterFileLogger | None = None) -> bool:
         """
         Verify whether exception should be ignored during execution of `func`
 
         Args:
             exp (Exception): Exception object raised by `func`
+            logger (logging.Logger | _IterFileLogger | None): Logger used for callable filter warnings.
 
         Returns:
             bool: True if exp should be ignored (retry), False otherwise
@@ -571,7 +643,7 @@ class TimeoutSampler:
 
         for entry, exception_filters in self.exceptions_dict.items():
             if isinstance(exp, entry) and self._is_exception_matched(
-                exp=exp, exception_filters=exception_filters, logger=self._logger
+                exp=exp, exception_filters=exception_filters, logger=self._logger if logger is None else logger
             ):
                 return True
 
