@@ -19,6 +19,9 @@ def retry(
     print_func_log: bool = True,
     print_func_args: bool = True,
     sensitive_keys: frozenset[str] | set[str] | None = None,
+    log_context: str = "",
+    log_file: str | os.PathLike[str] | None = None,
+    logger: logging.Logger | None = None,
 ) -> Callable
 ```
 
@@ -33,6 +36,11 @@ def retry(
 | `print_func_log` | `bool` | `True` | When `True`, includes function module and name in log output. |
 | `print_func_args` | `bool` | `True` | When `True` (and `print_func_log` is also `True`), includes function arguments and keyword arguments in log output. |
 | `sensitive_keys` | `frozenset[str] \| set[str] \| None` | `None` | Additional keys to redact from logged kwargs (case-insensitive exact match). Merged with the built-in default sensitive keys (`authorization`, `token`, `access_token`, `password`, `secret`, `api_key`, `apikey`). |
+| `log_context` | `str` | `""` | Outcome label for success, non-retried exception, or timeout. Retries are not logged. When empty, `Function: module.function` is used as the label (matching the waiting-log identity). |
+| `log_file` | `str \| os.PathLike[str] \| None` | `None` | Write sampler logs to this file path in addition to console output. Accepts `str` or `pathlib.Path`. Empty or whitespace-only values raise `ValueError`; invalid types raise `TypeError`. |
+| `logger` | `logging.Logger \| None` | `None` | Route all sampler logs through a caller-provided `logging.Logger`. Stdlib loggers without a `.success()` method fall back to `.info()` for success outcomes. Values that are not `logging.Logger` instances raise `TypeError`. |
+
+> **Note:** `log_file` and `logger` are mutually exclusive. Passing both raises `ValueError` at initialization time.
 
 ## Parameter Mapping to TimeoutSampler
 
@@ -47,6 +55,9 @@ Every `@retry` parameter maps directly to a [`TimeoutSampler`](api-timeout-sampl
 | `print_func_log` | `print_func_log` |
 | `print_func_args` | `print_func_args` |
 | `sensitive_keys` | `sensitive_keys` |
+| `log_context` | `log_context` |
+| `log_file` | `log_file` |
+| `logger` | `logger` |
 | *(decorated function)* | `func` |
 | *(positional args at call time)* | `func_args` |
 | *(keyword args at call time)* | `**func_kwargs` |
@@ -169,6 +180,27 @@ from timeout_sampler import retry
 def quiet_check():
     return some_condition()
 ```
+
+### Logging to a File or a Custom Logger
+
+```python
+import logging
+from timeout_sampler import retry
+
+my_logger = logging.getLogger("myapp.polling")
+
+
+@retry(wait_timeout=30, sleep=5, log_file="/var/log/sampler.log")
+def fetch_data():
+    return requests.get("https://api.example.com/data").ok
+
+
+@retry(wait_timeout=30, sleep=5, logger=my_logger)
+def fetch_more():
+    return requests.get("https://api.example.com/more").ok
+```
+
+`log_file` writes the sampler's logs to the given file in addition to the console. `logger` routes them through a `logging.Logger` you provide. The two parameters are mutually exclusive; passing both raises `ValueError` at initialization time. See [Controlling Log Output](controlling-logging.html) for details, including the `TIMEOUT_SAMPLER_LOG_FILE` environment variable.
 
 ### Redacting Sensitive Keys
 

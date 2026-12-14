@@ -157,6 +157,78 @@ See [Retrying Functions with the @retry Decorator](using-the-retry-decorator.htm
 
 > **Note:** When `print_func_log` is `False`, arguments are never shown — even if `print_func_args` is `True` — because the entire function info block is omitted.
 
+## Logging to a File and Through a Custom Logger
+
+The three boolean parameters control *what* is logged. Two parameters, `log_file` and `logger`, control *where* the logs go. They are available on both `TimeoutSampler` and the `@retry` decorator.
+
+### The `log_file` parameter
+
+Pass `log_file` to write a sampler's logs to a file in addition to the console. It accepts `str` or `pathlib.Path`:
+
+```python
+from timeout_sampler import TimeoutSampler
+
+for sample in TimeoutSampler(
+    wait_timeout=60,
+    sleep=5,
+    func=check_service,
+    log_file="/var/log/sampler.log",  # or pathlib.Path("/var/log/sampler.log")
+):
+    if sample:
+        break
+```
+
+Each sampler gets an isolated logger, so multiple samplers writing to different paths don't collide or cross-talk. The file handler is closed when iteration finishes, and console output is unchanged.
+
+The same parameter works on the decorator:
+
+```python
+from timeout_sampler import retry
+
+
+@retry(wait_timeout=30, sleep=5, log_file="/var/log/sampler.log")
+def fetch_data():
+    return requests.get("https://api.example.com/data").ok
+```
+
+### The `TIMEOUT_SAMPLER_LOG_FILE` environment variable
+
+To give the module's own logger a default file destination, set `TIMEOUT_SAMPLER_LOG_FILE` before importing `timeout-sampler`:
+
+```bash
+export TIMEOUT_SAMPLER_LOG_FILE=/var/log/timeout-sampler.log
+```
+
+The variable is read once at import time. Empty or whitespace-only values are treated as unset and create no file. This affects the module logger's output only; it does not change the behavior of `log_file` or `logger` on individual samplers.
+
+### The `logger` parameter
+
+Pass `logger` to route all sampler logs through a logger you provide. Any `logging.Logger` works, including loggers from `python-simple-logger` and the standard library:
+
+```python
+import logging
+from timeout_sampler import TimeoutSampler
+
+my_logger = logging.getLogger("myapp.polling")
+
+for sample in TimeoutSampler(
+    wait_timeout=60,
+    sleep=5,
+    func=check_service,
+    logger=my_logger,
+):
+    if sample:
+        break
+```
+
+When a stdlib logger has no `.success()` method (a `python-simple-logger` extension), success outcome lines fall back to `.info()`.
+
+### Validation and mutual exclusion
+
+- `log_file` and `logger` are mutually exclusive. Passing both raises `ValueError` at initialization time.
+- `log_file` must be a non-empty `str` or `os.PathLike[str]`. An empty or whitespace-only value raises `ValueError`; any other type raises `TypeError`.
+- `logger` must be a `logging.Logger` instance. Any other type raises `TypeError`.
+
 ## Advanced Usage
 
 ### Logging in Exception Scenarios
@@ -280,7 +352,7 @@ The startup waiting line and final outcome line are controlled by `print_log`, n
 The `print_func_args` parameter controls argument visibility in both the log output *and* the exception message. Verify that `print_func_args=False` is set on the `TimeoutSampler` or `@retry` call that raises the error.
 
 **I want to customize the logger itself**
-`timeout-sampler` uses `python-simple-logger` for its logging backend. The log parameters described on this page control *what* is logged, not *where* or *how*. To configure log levels, formats, or destinations, refer to `python-simple-logger` documentation.
+Pass `logger` to `TimeoutSampler` or `@retry` to route sampler logs through your own `logging.Logger`. Pass `log_file` to write them to a file, or set `TIMEOUT_SAMPLER_LOG_FILE` before importing to give the module logger a default file destination. The two parameters are mutually exclusive. For details, see [Logging to a File and Through a Custom Logger](#logging-to-a-file-and-through-a-custom-logger) above.
 
 **Sensitive values still appear in logs**
 Redaction only applies to dict keys that exactly match (case-insensitive) a known sensitive key. If your secret is under a non-standard key name, add it via `sensitive_keys=frozenset({"my_key"})`. Redaction applies to kwargs, positional args containing dicts, and nested structures.

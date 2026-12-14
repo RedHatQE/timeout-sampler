@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import datetime
 import functools
+import logging
+import os
 import sys
 import time
+import weakref
 from collections.abc import Callable
 from typing import Any
 
 from simple_logger.logger import get_logger
 
-LOGGER = get_logger(name=__name__)
+_env_log_file = os.environ.get("TIMEOUT_SAMPLER_LOG_FILE", "").strip() or None
+LOGGER: logging.Logger = get_logger(name=__name__, filename=_env_log_file)
 
 # A filter for matching exceptions: a substring to match against str(exception) or a callable returning True to ignore.
 ExceptionFilter = str | Callable[[Exception], bool]
@@ -21,6 +25,26 @@ __all__ = ["ExceptionFilter", "ExceptionsDict", "TimeoutExpiredError", "TimeoutS
 
 def _elapsed_time_log(elapsed_time: float) -> str:
     return f"Elapsed time: {elapsed_time} [{datetime.timedelta(seconds=elapsed_time)}]"
+
+
+def _create_file_logger(log_file: str) -> tuple[logging.Logger, logging.FileHandler]:
+    logger_cls = type(LOGGER)
+    file_logger: logging.Logger = logger_cls(name=__name__, level=LOGGER.level)
+    formatter = LOGGER.handlers[0].formatter if LOGGER.handlers else None
+
+    console_handler = logging.StreamHandler()
+    if formatter is not None:
+        console_handler.setFormatter(fmt=formatter)
+    file_logger.addHandler(hdlr=console_handler)
+
+    file_handler = logging.FileHandler(filename=log_file, mode="a", encoding="utf-8")
+    if formatter is not None:
+        file_handler.setFormatter(fmt=formatter)
+    file_handler.setLevel(level=LOGGER.level)
+    file_logger.addHandler(hdlr=file_handler)
+
+    file_logger.propagate = False
+    return file_logger, file_handler
 
 
 class TimeoutExpiredError(Exception):
@@ -103,6 +127,19 @@ class TimeoutSampler:
             Note: "token" matches any key named exactly "token" (any case) — keys like "nextPageToken" are not affected.
         log_context (str): Outcome label for success, non-retried exception or timeout. Retries are not logged.
             When empty, ``Function: module.function`` is used as the label (matching the waiting-log identity).
+        func_args (tuple[Any] | None): Positional arguments passed to func.
+        log_file (str | os.PathLike[str] | None): Path to a log file for this sampler instance.
+            Logs are written to both console and this file. Mutually exclusive with ``logger``.
+            When neither ``log_file`` nor ``logger`` is set, the default module logger is used
+            (which respects the ``TIMEOUT_SAMPLER_LOG_FILE`` environment variable at import time).
+        logger (logging.Logger | None): Custom ``logging.Logger`` instance to use instead of the
+            default logger. Mutually exclusive with ``log_file``.
+
+    Raises:
+        ValueError: If both ``log_file`` and ``logger`` are provided, or if ``log_file`` is empty
+            or whitespace.
+        TypeError: If ``sensitive_keys``, ``exceptions_dict``, ``log_file``, or ``logger`` has
+            an invalid type.
     """
 
     _MAX_REDACT_DEPTH: int = 20
@@ -129,8 +166,10 @@ class TimeoutSampler:
         sensitive_keys: frozenset[str] | set[str] | None = None,
         log_context: str = "",
         func_args: tuple[Any] | None = None,
+        log_file: str | os.PathLike[str] | None = None,
+        logger: logging.Logger | None = None,
         **func_kwargs: Any,
-    ):
+    ) -> None:
         self.wait_timeout = wait_timeout
         self.sleep = sleep
         self.func = func
@@ -150,6 +189,39 @@ class TimeoutSampler:
         self.exceptions_dict = self._validate_exceptions_dict(
             exceptions_dict=exceptions_dict if exceptions_dict is not None else {Exception: []}
         )
+        self._logger, self._file_handler = self._resolve_logger(log_file=log_file, logger=logger)
+        if self._file_handler is not None:
+            # Unpack positional-only args to satisfy FCN001 without noqa suppression.
+            weakref.finalize(*(self, self._file_handler.close))
+
+    @staticmethod
+    def _resolve_logger(
+        log_file: str | os.PathLike[str] | None,
+        logger: logging.Logger | None,
+    ) -> tuple[logging.Logger, logging.FileHandler | None]:
+        if log_file is not None and logger is not None:
+            raise ValueError("Cannot specify both 'log_file' and 'logger'")
+        if logger is not None:
+            if not isinstance(logger, logging.Logger):
+                raise TypeError(f"logger must be a logging.Logger instance, got {type(logger).__name__}")
+            return logger, None
+        if log_file is not None:
+            if not isinstance(log_file, (str, os.PathLike)):
+                raise TypeError(f"log_file must be a str or os.PathLike, got {type(log_file).__name__}")
+            log_file_path = os.fspath(path=log_file)
+            if not isinstance(log_file_path, str):
+                raise TypeError(f"log_file must represent a string path, got {type(log_file_path).__name__}")
+            if not log_file_path.strip():
+                raise ValueError("log_file must not be empty or whitespace")
+            return _create_file_logger(log_file=log_file_path)
+        return LOGGER, None
+
+    def _log_success(self, msg: str) -> None:
+        success_fn = getattr(self._logger, "success", None)
+        if callable(success_fn):
+            success_fn(msg=msg)
+        else:
+            self._logger.info(msg=msg)
 
     @staticmethod
     def _validate_exceptions_dict(exceptions_dict: ExceptionsDict) -> ExceptionsDict:
@@ -242,7 +314,9 @@ class TimeoutSampler:
             if isinstance(data, tuple):
                 return tuple(self._redact(item, _depth=_depth + 1) for item in data)
         except RecursionError:
-            LOGGER.warning(f"Redaction failed due to circular reference in data; data type: {type(data).__name__}")
+            self._logger.warning(
+                msg=f"Redaction failed due to circular reference in data; data type: {type(data).__name__}"
+            )
             return "<redaction failed: circular reference>"
         return data
 
@@ -297,64 +371,76 @@ class TimeoutSampler:
         Raises:
             TimeoutExpiredError: if `func` takes longer than `wait_timeout` seconds to return a value
         """
-        timeout_watch = TimeoutWatch(timeout=self.wait_timeout)
-        if self.print_log:
-            log = (
-                f"Waiting for {self.wait_timeout} seconds"
-                f" [{datetime.timedelta(seconds=self.wait_timeout)}], retry every"
-                f" {self.sleep} seconds."
+        try:
+            timeout_watch = TimeoutWatch(timeout=self.wait_timeout)
+            if self.print_log:
+                log = (
+                    f"Waiting for {self.wait_timeout} seconds"
+                    f" [{datetime.timedelta(seconds=self.wait_timeout)}], retry every"
+                    f" {self.sleep} seconds."
+                )
+
+                if self.print_func_log:
+                    log += f" ({self._func_log})"
+
+                self._logger.info(msg=log)
+
+            last_exp = None
+            elapsed_time = None
+            while timeout_watch.remaining_time() > 0:
+                try:
+                    elapsed_time = self.wait_timeout - timeout_watch.remaining_time()
+                    yield self.func(*self.func_args, **self.func_kwargs)
+                    time.sleep(self.sleep)
+                    elapsed_time = None
+
+                except Exception as exp:  # noqa: BLE001
+                    last_exp = exp
+                    elapsed_time = self.wait_timeout - timeout_watch.remaining_time()
+
+                    if not self._should_ignore_exception(exp=last_exp):
+                        raise TimeoutExpiredError(
+                            self._get_exception_log(exp=last_exp),
+                            last_exp=last_exp,
+                            elapsed_time=elapsed_time,
+                        ) from last_exp
+
+                    time.sleep(self.sleep)
+                    elapsed_time = None
+
+                finally:
+                    if self.print_log and elapsed_time is not None:
+                        if sys.exc_info()[0] is GeneratorExit:
+                            self._log_success(msg=self._outcome_log(elapsed_time=elapsed_time, outcome="succeeded"))
+                        else:
+                            self._logger.error(
+                                msg=self._outcome_log(elapsed_time=elapsed_time, outcome="failed", last_exp=last_exp)
+                            )
+
+            timeout_elapsed = self.wait_timeout - timeout_watch.remaining_time()
+            if self.print_log:
+                self._logger.error(
+                    msg=self._outcome_log(elapsed_time=timeout_elapsed, outcome="timed out", last_exp=last_exp)
+                )
+            timeout_error = TimeoutExpiredError(
+                value=self._get_exception_log(exp=last_exp),
+                last_exp=last_exp,
+                elapsed_time=timeout_elapsed,
             )
-
-            if self.print_func_log:
-                log += f" ({self._func_log})"
-
-            LOGGER.info(log)
-
-        last_exp = None
-        elapsed_time = None
-        while timeout_watch.remaining_time() > 0:
-            try:
-                elapsed_time = self.wait_timeout - timeout_watch.remaining_time()
-                yield self.func(*self.func_args, **self.func_kwargs)
-                time.sleep(self.sleep)
-                elapsed_time = None
-
-            except Exception as exp:  # noqa: BLE001
-                last_exp = exp
-                elapsed_time = self.wait_timeout - timeout_watch.remaining_time()
-
-                if not self._should_ignore_exception(exp=last_exp):
-                    raise TimeoutExpiredError(
-                        self._get_exception_log(exp=last_exp),
-                        last_exp=last_exp,
-                        elapsed_time=elapsed_time,
-                    ) from last_exp
-
-                time.sleep(self.sleep)
-                elapsed_time = None
-
-            finally:
-                if self.print_log and elapsed_time is not None:
-                    if sys.exc_info()[0] is GeneratorExit:
-                        LOGGER.success(self._outcome_log(elapsed_time=elapsed_time, outcome="succeeded"))
-                    else:
-                        LOGGER.error(self._outcome_log(elapsed_time=elapsed_time, outcome="failed", last_exp=last_exp))
-
-        timeout_elapsed = self.wait_timeout - timeout_watch.remaining_time()
-        if self.print_log:
-            LOGGER.error(self._outcome_log(elapsed_time=timeout_elapsed, outcome="timed out", last_exp=last_exp))
-        timeout_error = TimeoutExpiredError(
-            value=self._get_exception_log(exp=last_exp),
-            last_exp=last_exp,
-            elapsed_time=timeout_elapsed,
-        )
-        if last_exp is None:
-            # Plain raise: `from None` would suppress any context the caller is handling.
-            raise timeout_error
-        raise timeout_error from last_exp
+            if last_exp is None:
+                # Plain raise: `from None` would suppress any context the caller is handling.
+                raise timeout_error
+            raise timeout_error from last_exp
+        finally:
+            if self._file_handler is not None:
+                self._file_handler.close()
 
     @staticmethod
-    def _is_exception_matched(exp: Exception, exception_filters: list[ExceptionFilter]) -> bool:
+    def _is_exception_matched(
+        exp: Exception,
+        exception_filters: list[ExceptionFilter],
+        logger: logging.Logger | None = None,
+    ) -> bool:
         """
         Verify whether exception should be ignored during retry.
 
@@ -365,6 +451,8 @@ class TimeoutSampler:
                 or callables that receive the exception and return a truthy value to ignore.
                 Callables must accept exactly one positional argument (the exception instance).
                 Zero-arg or multi-arg callables will raise at runtime and be treated as non-matching.
+            logger (logging.Logger | None): Logger used for callable filter warnings.
+                Defaults to the module ``LOGGER``.
 
         Returns:
             bool: True if exception should be ignored (retry), False otherwise
@@ -379,9 +467,11 @@ class TimeoutSampler:
                     if filter_item(exp):
                         return True
                 except Exception as filter_error:  # noqa: BLE001
-                    LOGGER.warning(
-                        f"Callable filter {filter_item!r} raised {filter_error!r} "
-                        f"for {type(exp).__name__}, treating as non-matching"
+                    (logger or LOGGER).warning(
+                        msg=(
+                            f"Callable filter {filter_item!r} raised {filter_error!r} "
+                            f"for {type(exp).__name__}, treating as non-matching"
+                        )
                     )
                     continue
             elif isinstance(filter_item, str):
@@ -403,7 +493,9 @@ class TimeoutSampler:
         """
 
         for entry, exception_filters in self.exceptions_dict.items():
-            if isinstance(exp, entry) and self._is_exception_matched(exp=exp, exception_filters=exception_filters):
+            if isinstance(exp, entry) and self._is_exception_matched(
+                exp=exp, exception_filters=exception_filters, logger=self._logger
+            ):
                 return True
 
         return False
@@ -454,6 +546,8 @@ def retry(
     print_func_args: bool = True,
     sensitive_keys: frozenset[str] | set[str] | None = None,
     log_context: str = "",
+    log_file: str | os.PathLike[str] | None = None,
+    logger: logging.Logger | None = None,
 ) -> Callable:
     """
     Decorator for TimeoutSampler, For usage see TimeoutSampler.
@@ -469,6 +563,12 @@ def retry(
             Merged with the default sensitive keys.
         log_context (str): Outcome label for success, non-retried exception or timeout. Retries are not logged.
             When empty, ``Function: module.function`` is used as the label (matching the waiting-log identity).
+        log_file (str | os.PathLike[str] | None): Path to a log file for each sampler run.
+            Logs are written to both console and this file. Mutually exclusive with ``logger``.
+            When neither ``log_file`` nor ``logger`` is set, the default module logger is used
+            (which respects the ``TIMEOUT_SAMPLER_LOG_FILE`` environment variable at import time).
+        logger (logging.Logger | None): Custom ``logging.Logger`` instance to use instead of the
+            default logger. Mutually exclusive with ``log_file``.
 
     Returns:
         Callable: The decorated function that will be retried on failure.
@@ -476,6 +576,10 @@ def retry(
     Raises:
         TimeoutExpiredError: When the decorated function fails to return a truthy value
             within the specified wait_timeout.
+        ValueError: When the decorated function is called with both ``log_file`` and ``logger``
+            set, or with an empty/whitespace ``log_file``.
+        TypeError: When the decorated function is called with invalid ``sensitive_keys``,
+            ``exceptions_dict``, ``log_file``, or ``logger`` types.
 
     Example:
         from timeout_sampler import retry
@@ -499,6 +603,8 @@ def retry(
                 sensitive_keys=sensitive_keys,
                 log_context=log_context,
                 func_args=args,
+                log_file=log_file,
+                logger=logger,
                 **kwargs,
             ):
                 if sample:

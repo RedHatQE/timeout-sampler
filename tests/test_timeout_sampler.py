@@ -1,11 +1,21 @@
 from __future__ import annotations
 
+import logging
+import os
 import re
+import subprocess
+import sys
+import textwrap
+from collections.abc import Callable
+from contextlib import nullcontext
+from pathlib import Path
 from typing import NoReturn
 from unittest.mock import MagicMock
 
 import pytest
+from simple_logger.logger import LOGGERS, SUCCESS, get_logger
 
+import timeout_sampler
 from timeout_sampler import ExceptionsDict, TimeoutExpiredError, TimeoutSampler, retry
 
 
@@ -836,3 +846,541 @@ def test_timeout_expired_error_keeps_caller_context_without_exception():
 
     assert isinstance(error_info.value.__context__, RuntimeError)
     assert error_info.value.__suppress_context__ is False
+
+
+# logging support tests
+
+
+class _ListHandler(logging.Handler):
+    """In-memory logging handler capturing records for assertions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+class _BytesPathLike(os.PathLike):
+    """PathLike whose __fspath__ returns bytes — must be rejected with TypeError."""
+
+    def __fspath__(self) -> bytes:
+        return b"/tmp/bytes-path.log"
+
+
+def _raise_value_error() -> NoReturn:
+    raise ValueError("value-error-for-log-file-tests")
+
+
+def _raise_connection_error() -> NoReturn:
+    raise ConnectionError("connection-error-for-log-file-tests")
+
+
+class TestLoggingSupport:
+    """Tests for log_file / logger / TIMEOUT_SAMPLER_LOG_FILE logging support (issue #156)."""
+
+    @staticmethod
+    def _make_stdlib_logger(name: str) -> tuple[logging.Logger, _ListHandler]:
+        # Direct instantiation is the point: getLogger() returns simple_logger's class with .success.
+        stdlib_logger = logging.Logger(name=name)  # noqa: LOG001
+        handler = _ListHandler()
+        stdlib_logger.addHandler(hdlr=handler)
+        return stdlib_logger, handler
+
+    @staticmethod
+    def _messages_at_level(handler: _ListHandler, level: int) -> list[str]:
+        return [record.getMessage() for record in handler.records if record.levelno == level]
+
+    @staticmethod
+    def _run_sampler_subprocess(
+        code: str,
+        tmp_path: Path,
+        env_log_file: str | None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        if env_log_file is None:
+            env.pop("TIMEOUT_SAMPLER_LOG_FILE", None)
+        else:
+            env["TIMEOUT_SAMPLER_LOG_FILE"] = env_log_file
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env.get('PYTHONPATH', '')}"
+        cmd = [sys.executable, "-c", code]
+        # [cmd] packed: run's popenargs are positional-only, FCN001 requires no bare positional args.
+        return subprocess.run(*[cmd], env=env, cwd=tmp_path, capture_output=True, text=True, check=True)
+
+    @staticmethod
+    def _raise_status_error(status: int) -> NoReturn:
+        raise StatusError(status=status)
+
+    # ------------------------------------------------ TIMEOUT_SAMPLER_LOG_FILE
+
+    def test_env_var_log_file_creates_file(self, tmp_path: Path) -> None:
+        log_file = tmp_path / "env.log"
+        code = textwrap.dedent(
+            text="""\
+            import timeout_sampler
+
+            for sample in timeout_sampler.TimeoutSampler(
+                wait_timeout=1, sleep=0, func=lambda: True, print_func_log=False
+            ):
+                if sample:
+                    break
+            """
+        )
+        self._run_sampler_subprocess(code=code, tmp_path=tmp_path, env_log_file=str(log_file))
+
+        assert log_file.exists()
+        content = log_file.read_text(encoding="utf-8")
+        assert "Waiting for" in content
+        assert "succeeded after" in content
+
+    @pytest.mark.parametrize(
+        "env_value",
+        [
+            pytest.param(None, id="unset"),
+            pytest.param("", id="empty"),
+            pytest.param("   ", id="whitespace"),
+        ],
+    )
+    def test_env_var_disabled_creates_no_file(self, tmp_path: Path, env_value: str | None) -> None:
+        code = textwrap.dedent(
+            text="""\
+            import logging
+
+            import timeout_sampler
+
+            has_file_handler = any(
+                isinstance(handler, logging.FileHandler) for handler in timeout_sampler.LOGGER.handlers
+            )
+            print(f"HAS_FILE_HANDLER={has_file_handler}")
+            for sample in timeout_sampler.TimeoutSampler(
+                wait_timeout=1, sleep=0, func=lambda: True, print_func_log=False
+            ):
+                if sample:
+                    break
+            """
+        )
+        result = self._run_sampler_subprocess(code=code, tmp_path=tmp_path, env_log_file=env_value)
+
+        assert "HAS_FILE_HANDLER=False" in result.stdout
+        assert list(tmp_path.iterdir()) == []
+
+    # ------------------------------------------------------- log_file argument
+
+    @pytest.mark.parametrize(
+        "as_path, func, exceptions_dict, expected_line, expect_timeout",
+        [
+            pytest.param(False, lambda: True, None, "succeeded after", False, id="str_success"),
+            pytest.param(True, lambda: True, None, "succeeded after", False, id="path_success"),
+            pytest.param(False, _raise_value_error, {ConnectionError: []}, "failed after", True, id="str_failure"),
+            pytest.param(True, _raise_value_error, {ConnectionError: []}, "failed after", True, id="path_failure"),
+            pytest.param(
+                False,
+                _raise_connection_error,
+                {ConnectionError: []},
+                "timed out after",
+                True,
+                id="str_timeout",
+            ),
+            pytest.param(
+                True,
+                _raise_connection_error,
+                {ConnectionError: []},
+                "timed out after",
+                True,
+                id="path_timeout",
+            ),
+        ],
+    )
+    def test_log_file_writes_outcome_lines(
+        self,
+        tmp_path: Path,
+        as_path: bool,
+        func: Callable,
+        exceptions_dict: ExceptionsDict | None,
+        expected_line: str,
+        expect_timeout: bool,
+    ) -> None:
+        log_file = tmp_path / "outcome.log"
+        sampler = TimeoutSampler(
+            wait_timeout=0.2 if expect_timeout else 1,
+            sleep=0,
+            func=func,
+            exceptions_dict=exceptions_dict,
+            print_func_log=False,
+            log_file=log_file if as_path else str(log_file),
+        )
+
+        with pytest.raises(TimeoutExpiredError) if expect_timeout else nullcontext():
+            for sample in sampler:
+                if sample:
+                    break
+
+        content = log_file.read_text(encoding="utf-8")
+        assert "Waiting for" in content
+        assert expected_line in content
+
+    @pytest.mark.parametrize("as_path", [pytest.param(False, id="str"), pytest.param(True, id="path")])
+    def test_file_handler_closed_after_break(self, tmp_path: Path, as_path: bool) -> None:
+        log_file = tmp_path / "closed.log"
+        sampler = TimeoutSampler(
+            wait_timeout=1,
+            sleep=0,
+            func=lambda: True,
+            print_func_log=False,
+            log_file=log_file if as_path else str(log_file),
+        )
+        for sample in sampler:
+            if sample:
+                break
+
+        assert sampler._file_handler is not None
+        assert sampler._file_handler.stream is None
+
+    def test_file_handler_closed_after_timeout(self, tmp_path: Path) -> None:
+        log_file = tmp_path / "closed-timeout.log"
+        sampler = TimeoutSampler(
+            wait_timeout=0.2,
+            sleep=0,
+            func=lambda: False,
+            print_func_log=False,
+            log_file=log_file,
+        )
+
+        def _run_until_timeout() -> None:
+            for _ in sampler:
+                continue
+
+        with pytest.raises(TimeoutExpiredError):
+            _run_until_timeout()
+
+        assert sampler._file_handler.stream is None
+
+    def test_iterating_same_sampler_twice_appends_and_closes(self, tmp_path: Path) -> None:
+        log_file = tmp_path / "twice.log"
+        sampler = TimeoutSampler(
+            wait_timeout=1,
+            sleep=0,
+            func=lambda: True,
+            print_func_log=False,
+            log_file=log_file,
+        )
+        for _ in range(2):
+            for sample in sampler:
+                if sample:
+                    break
+            assert sampler._file_handler.stream is None
+
+        content = log_file.read_text(encoding="utf-8")
+        assert content.count("Waiting for") == 2
+        assert content.count("succeeded after") == 2
+
+    def test_log_file_isolation_between_samplers(self, tmp_path: Path) -> None:
+        loggers_before = set(LOGGERS)
+        a_log = tmp_path / "a.log"
+        b_log = tmp_path / "b.log"
+        sampler_a = TimeoutSampler(
+            wait_timeout=1,
+            sleep=0,
+            func=lambda: True,
+            log_context="sampler-a",
+            print_func_log=False,
+            log_file=a_log,
+        )
+        sampler_b = TimeoutSampler(
+            wait_timeout=1,
+            sleep=0,
+            func=lambda: True,
+            log_context="sampler-b",
+            print_func_log=False,
+            log_file=b_log,
+        )
+
+        # Interleave: start both generators before finishing either.
+        iter_a = iter(sampler_a)
+        iter_b = iter(sampler_b)
+        assert next(iter_a)
+        assert next(iter_b)
+        for sample in iter_a:
+            if sample:
+                break
+        for sample in iter_b:
+            if sample:
+                break
+        # Close explicitly: the local iterator references keep generators alive past the asserts.
+        iter_a.close()
+        iter_b.close()
+
+        a_content = a_log.read_text(encoding="utf-8")
+        b_content = b_log.read_text(encoding="utf-8")
+        assert "sampler-a succeeded after" in a_content
+        assert "sampler-b" not in a_content
+        assert "sampler-b succeeded after" in b_content
+        assert "sampler-a" not in b_content
+        # Per-sampler file loggers are not registered in simple_logger's registry.
+        assert "timeout_sampler" in loggers_before
+        assert set(LOGGERS) == loggers_before
+
+    @pytest.mark.parametrize("as_path", [pytest.param(False, id="str"), pytest.param(True, id="path")])
+    def test_retry_decorator_log_file(self, tmp_path: Path, as_path: bool) -> None:
+        log_file = tmp_path / "retry.log"
+
+        @retry(
+            wait_timeout=1,
+            sleep=0,
+            print_func_log=False,
+            log_file=log_file if as_path else str(log_file),
+        )
+        def eventually_true():
+            return True
+
+        eventually_true()
+
+        content = log_file.read_text(encoding="utf-8")
+        assert "Waiting for" in content
+        assert "succeeded after" in content
+
+    def test_retry_repeated_calls_append_without_handler_leaks(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        log_file = tmp_path / "retry-repeated.log"
+        created_handlers: list[logging.FileHandler] = []
+        original_create_file_logger = timeout_sampler._create_file_logger
+
+        def _spy_create_file_logger(log_file: str) -> tuple[logging.Logger, logging.FileHandler]:
+            file_logger, file_handler = original_create_file_logger(log_file=log_file)
+            created_handlers.append(file_handler)
+            return file_logger, file_handler
+
+        monkeypatch.setattr("timeout_sampler._create_file_logger", _spy_create_file_logger)
+
+        @retry(wait_timeout=1, sleep=0, print_func_log=False, log_file=log_file)
+        def eventually_true():
+            return True
+
+        eventually_true()
+        eventually_true()
+
+        assert len(created_handlers) == 2
+        assert all(handler.stream is None for handler in created_handlers)
+        content = log_file.read_text(encoding="utf-8")
+        assert content.count("Waiting for") == 2
+        assert content.count("succeeded after") == 2
+
+    # -------------------------------------------------------- logger argument
+
+    @pytest.mark.parametrize(
+        "func, exceptions_dict, expected_level, expected_line, expect_timeout, wait_timeout",
+        [
+            pytest.param(lambda: True, None, logging.INFO, "succeeded after", False, 1, id="stdlib_success_info"),
+            pytest.param(
+                _raise_value_error,
+                {ConnectionError: []},
+                logging.ERROR,
+                "failed after",
+                True,
+                1,
+                id="stdlib_failure_error",
+            ),
+            pytest.param(
+                _raise_connection_error,
+                {ConnectionError: []},
+                logging.ERROR,
+                "timed out after",
+                True,
+                0.2,
+                id="stdlib_timeout_error",
+            ),
+        ],
+    )
+    def test_custom_stdlib_logger_outcomes(
+        self,
+        func: Callable,
+        exceptions_dict: ExceptionsDict | None,
+        expected_level: int,
+        expected_line: str,
+        expect_timeout: bool,
+        wait_timeout: float,
+    ) -> None:
+        stdlib_logger, handler = self._make_stdlib_logger(name="test_stdlib_outcomes")
+        assert not hasattr(stdlib_logger, "success")
+
+        with pytest.raises(TimeoutExpiredError) if expect_timeout else nullcontext():
+            for sample in TimeoutSampler(
+                wait_timeout=wait_timeout,
+                sleep=0,
+                func=func,
+                exceptions_dict=exceptions_dict,
+                print_func_log=False,
+                logger=stdlib_logger,
+            ):
+                if sample:
+                    break
+
+        info_messages = self._messages_at_level(handler=handler, level=logging.INFO)
+        assert any("Waiting for" in msg for msg in info_messages)
+        outcome_messages = self._messages_at_level(handler=handler, level=expected_level)
+        assert any(expected_line in msg for msg in outcome_messages)
+
+    def test_custom_logger_logs_callable_filter_warning(self) -> None:
+        stdlib_logger, handler = self._make_stdlib_logger(name="test_stdlib_filter_warning")
+
+        def _run_until_error() -> None:
+            for _ in TimeoutSampler(
+                wait_timeout=1,
+                sleep=0,
+                func=self._raise_status_error,
+                exceptions_dict={StatusError: [lambda exc: exc.missing_attribute >= 500]},
+                print_log=False,
+                logger=stdlib_logger,
+                status=502,
+            ):
+                continue
+
+        with pytest.raises(TimeoutExpiredError):
+            _run_until_error()
+
+        warning_messages = self._messages_at_level(handler=handler, level=logging.WARNING)
+        assert any("Callable filter" in msg for msg in warning_messages)
+
+    def test_custom_logger_logs_redaction_warning_on_circular_reference(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        stdlib_logger, handler = self._make_stdlib_logger(name="test_stdlib_redaction_warning")
+        circular: dict = {}
+        circular["self"] = circular
+        # Keep recursing past the depth guard so the real RecursionError path runs.
+        monkeypatch.setattr(TimeoutSampler, "_MAX_REDACT_DEPTH", 5000)
+
+        for sample in TimeoutSampler(
+            wait_timeout=1,
+            sleep=0,
+            func=lambda **kwargs: True,
+            print_func_log=True,
+            print_func_args=True,
+            logger=stdlib_logger,
+            data=circular,
+        ):
+            if sample:
+                break
+
+        warning_messages = self._messages_at_level(handler=handler, level=logging.WARNING)
+        assert any("circular reference" in msg for msg in warning_messages)
+
+    def test_simple_logger_instance_success_level(self) -> None:
+        simple_logger_instance = get_logger(name="test_simple_logger_success")
+        handler = _ListHandler()
+        simple_logger_instance.addHandler(hdlr=handler)
+
+        for sample in TimeoutSampler(
+            wait_timeout=1,
+            sleep=0,
+            func=lambda: True,
+            print_func_log=False,
+            logger=simple_logger_instance,
+        ):
+            if sample:
+                break
+
+        assert SUCCESS == 32
+        success_messages = self._messages_at_level(handler=handler, level=SUCCESS)
+        assert any("succeeded after" in msg for msg in success_messages)
+
+    def test_retry_decorator_with_custom_logger(self) -> None:
+        stdlib_logger, handler = self._make_stdlib_logger(name="test_stdlib_retry")
+
+        @retry(wait_timeout=1, sleep=0, print_func_log=False, logger=stdlib_logger)
+        def eventually_true():
+            return True
+
+        eventually_true()
+
+        info_messages = self._messages_at_level(handler=handler, level=logging.INFO)
+        assert any("succeeded after" in msg for msg in info_messages)
+
+    # ------------------------------------------------------ __init__ validation
+
+    def test_log_file_and_logger_are_mutually_exclusive(self, tmp_path: Path) -> None:
+        custom_logger = logging.getLogger(name="test_exclusive")
+
+        with pytest.raises(ValueError, match="Cannot specify both"):
+            TimeoutSampler(
+                wait_timeout=1,
+                sleep=0,
+                func=lambda: True,
+                print_log=False,
+                log_file=str(tmp_path / "unused.log"),
+                logger=custom_logger,
+            )
+
+        @retry(
+            wait_timeout=1,
+            sleep=0,
+            print_log=False,
+            log_file=str(tmp_path / "unused-retry.log"),
+            logger=custom_logger,
+        )
+        def decorated():
+            return True
+
+        with pytest.raises(ValueError, match="Cannot specify both"):
+            decorated()
+
+    @pytest.mark.parametrize(
+        "invalid_log_file, expected_error",
+        [
+            pytest.param("", ValueError, id="log_file_empty"),
+            pytest.param("   ", ValueError, id="log_file_whitespace"),
+            pytest.param("\t\n", ValueError, id="log_file_tab_newline"),
+            pytest.param(123, TypeError, id="log_file_int"),
+            pytest.param(True, TypeError, id="log_file_bool"),
+            pytest.param(b"/tmp/x.log", TypeError, id="log_file_bytes"),
+            pytest.param(_BytesPathLike(), TypeError, id="log_file_pathlike_bytes"),
+        ],
+    )
+    def test_invalid_log_file_raises(self, invalid_log_file: object, expected_error: type[Exception]) -> None:
+        with pytest.raises(expected_error):
+            TimeoutSampler(
+                wait_timeout=1,
+                sleep=0,
+                func=lambda: True,
+                print_log=False,
+                log_file=invalid_log_file,
+            )
+
+    @pytest.mark.parametrize(
+        "invalid_logger",
+        [
+            pytest.param("not-a-logger", id="logger_string"),
+            pytest.param(123, id="logger_int"),
+            pytest.param(object(), id="logger_object"),
+        ],
+    )
+    def test_invalid_logger_raises(self, invalid_logger: object) -> None:
+        with pytest.raises(TypeError, match=r"logger must be a logging\.Logger"):
+            TimeoutSampler(
+                wait_timeout=1,
+                sleep=0,
+                func=lambda: True,
+                print_log=False,
+                logger=invalid_logger,
+            )
+
+    def test_invalid_exceptions_dict_with_log_file_creates_no_file(self, tmp_path: Path) -> None:
+        log_file = tmp_path / "never-created.log"
+        with pytest.raises(TypeError, match="exceptions_dict must be a dict"):
+            TimeoutSampler(
+                wait_timeout=1,
+                sleep=0,
+                func=lambda: True,
+                exceptions_dict="not-a-dict",
+                print_log=False,
+                log_file=log_file,
+            )
+
+        assert not log_file.exists()
+        assert list(tmp_path.iterdir()) == []
