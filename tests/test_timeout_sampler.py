@@ -16,7 +16,7 @@ from typing import NoReturn
 from unittest.mock import MagicMock
 
 import pytest
-from simple_logger.logger import LOGGERS, SUCCESS, RedactingFilter, get_logger
+from simple_logger.logger import LOGGERS, SUCCESS, DuplicateFilter, RedactingFilter, get_logger
 
 import timeout_sampler
 from timeout_sampler import ExceptionsDict, TimeoutExpiredError, TimeoutSampler, retry
@@ -1329,6 +1329,27 @@ class _PositionalOnlyHandleHandler(logging.Handler):
         return True
 
 
+class _StatefulFirstEventFilter(logging.Filter):
+    """Stateful logger-level filter admitting only the first event — counts every call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        self.calls += 1
+        return self.calls == 1
+
+
+class _RedactingDuplicateFilter(DuplicateFilter):
+    """DuplicateFilter subclass that also redacts — must still run for file records."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        result = super().filter(record=record)
+        record.msg = str(record.msg).replace("secretval", "REDACTED")
+        return result
+
+
 def _raise_value_error() -> NoReturn:
     raise ValueError("value-error-for-log-file-tests")
 
@@ -2631,8 +2652,8 @@ class TestLoggingSupport:
 
         assert captured
         for record in captured:
-            # Real caller info from timeout_sampler, not the findCaller fallback.
-            assert record.pathname.endswith("timeout_sampler/__init__.py")
+            # Real caller info from timeout_sampler, not the findCaller fallback (OS-independent).
+            assert Path(record.pathname).parts[-2:] == ("timeout_sampler", "__init__.py")
             assert record.pathname != "(unknown file)"
             assert record.lineno > 0
             assert record.funcName == "__iter__"
@@ -2793,3 +2814,206 @@ class TestLoggingSupport:
         content = log_path.read_text(encoding="utf-8")
         assert content.count("Waiting for") == 2
         assert content.count("overlap succeeded after") == 2
+
+    def test_ancestor_file_handler_redaction_without_duplication(self, tmp_path: Path) -> None:
+        # Finding #1: a root FileHandler on the same path keeps its handler-level redaction,
+        # and the outcome line reaches the file exactly once (the per-iteration handler defers).
+        log_path = tmp_path / "ancestor-redact.log"
+        root_file_handler = logging.FileHandler(filename=log_path, mode="a", encoding="utf-8")
+        root_file_handler.addFilter(filter=RedactingFilter(patterns=["password"]))
+        root = logging.getLogger()
+        root.addHandler(hdlr=root_file_handler)
+        original_propagate = timeout_sampler.LOGGER.propagate
+        timeout_sampler.LOGGER.propagate = True
+
+        def _raise_password_error() -> NoReturn:
+            raise ValueError("password=rootsecret99")  # pragma: allowlist secret
+
+        def _run_until_failure() -> None:
+            for _ in TimeoutSampler(
+                wait_timeout=0.2,
+                sleep=0,
+                func=_raise_password_error,
+                print_func_log=False,
+                log_file=log_path,
+                exceptions_dict={},
+            ):
+                continue
+
+        try:
+            with pytest.raises(TimeoutExpiredError):
+                _run_until_failure()
+        finally:
+            timeout_sampler.LOGGER.propagate = original_propagate
+            root.removeHandler(hdlr=root_file_handler)
+            root_file_handler.close()
+
+        content = log_path.read_text(encoding="utf-8")
+        assert "rootsecret99" not in content
+        assert "*****" in content
+        assert content.count("failed after") == 1
+
+    def test_lowering_logger_level_mid_poll_admits_outcome_in_file(self, tmp_path: Path) -> None:
+        # Finding #3: the level gate is evaluated per event, so a mid-poll level drop
+        # admits the outcome line while the startup line stays dropped.
+        log_path = tmp_path / "level-drop.log"
+        original_level = timeout_sampler.LOGGER.level
+        timeout_sampler.LOGGER.setLevel(level=logging.ERROR)
+        iterator = iter(
+            TimeoutSampler(
+                wait_timeout=2,
+                sleep=0,
+                func=lambda: True,
+                print_func_log=False,
+                log_file=log_path,
+                log_context="level-drop",
+            )
+        )
+        try:
+            assert next(iterator)  # Startup INFO (20) is below ERROR (40) — dropped.
+            timeout_sampler.LOGGER.setLevel(level=logging.INFO)
+            iterator.close()  # SUCCESS (32) now clears the INFO (20) threshold.
+        finally:
+            timeout_sampler.LOGGER.setLevel(level=original_level)
+
+        content = log_path.read_text(encoding="utf-8")
+        assert "Waiting for" not in content
+        assert "level-drop succeeded after" in content
+
+    def test_file_handled_records_skip_last_resort(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Finding #4: when log_file handled the record, logging.lastResort must not receive a copy.
+        log_path = tmp_path / "file-only.log"
+        original_handlers = list(timeout_sampler.LOGGER.handlers)
+        original_propagate = timeout_sampler.LOGGER.propagate
+        last_resort_handler = _ListHandler()
+        last_resort_handler.setLevel(level=logging.WARNING)
+        for handler in original_handlers:
+            timeout_sampler.LOGGER.removeHandler(hdlr=handler)
+        timeout_sampler.LOGGER.propagate = False
+        monkeypatch.setattr(logging, "lastResort", last_resort_handler)
+
+        def _raise_boom() -> NoReturn:
+            raise ValueError("boom")
+
+        def _run_until_failure() -> None:
+            for _ in TimeoutSampler(
+                wait_timeout=0.2,
+                sleep=0,
+                func=_raise_boom,
+                print_func_log=False,
+                log_file=log_path,
+                exceptions_dict={},
+            ):
+                continue
+
+        try:
+            with pytest.raises(TimeoutExpiredError):
+                _run_until_failure()
+            captured = list(last_resort_handler.records)
+        finally:
+            timeout_sampler.LOGGER.propagate = original_propagate
+            for handler in original_handlers:
+                timeout_sampler.LOGGER.addHandler(hdlr=handler)
+
+        assert "failed after" in log_path.read_text(encoding="utf-8")
+        assert captured == []
+
+    def test_stateful_logger_filter_runs_once_per_event(self, tmp_path: Path) -> None:
+        # Finding #5: logger-level filters run once per event; file and console share the verdict.
+        log_path = tmp_path / "stateful-filter.log"
+        console_handler = _ListHandler()
+        stateful_filter = _StatefulFirstEventFilter()
+        timeout_sampler.LOGGER.addHandler(hdlr=console_handler)
+        timeout_sampler.LOGGER.addFilter(filter=stateful_filter)
+        try:
+            for sample in TimeoutSampler(
+                wait_timeout=1,
+                sleep=0,
+                func=lambda: True,
+                print_func_log=False,
+                log_file=log_path,
+                log_context="stateful-filter",
+            ):
+                if sample:
+                    break
+            console_messages = [record.getMessage() for record in console_handler.records]
+        finally:
+            timeout_sampler.LOGGER.removeFilter(filter=stateful_filter)
+            timeout_sampler.LOGGER.removeHandler(hdlr=console_handler)
+
+        assert stateful_filter.calls == 2  # startup + outcome — not once per destination.
+        file_content = log_path.read_text(encoding="utf-8")
+        assert any("Waiting for" in msg for msg in console_messages)
+        assert "Waiting for" in file_content
+        assert not any("succeeded after" in msg for msg in console_messages)
+        assert "succeeded after" not in file_content
+
+    def test_duplicate_filter_subclass_redaction_reaches_file(self, tmp_path: Path) -> None:
+        # Finding #6: a DuplicateFilter subclass overriding filter() still runs for file records.
+        log_path = tmp_path / "subclass-redact.log"
+        redacting_duplicate = _RedactingDuplicateFilter()
+        timeout_sampler.LOGGER.addFilter(filter=redacting_duplicate)
+
+        def _raise_token_error() -> NoReturn:
+            raise ValueError("token=secretval")  # pragma: allowlist secret
+
+        def _run_until_failure() -> None:
+            for _ in TimeoutSampler(
+                wait_timeout=0.2,
+                sleep=0,
+                func=_raise_token_error,
+                print_func_log=False,
+                log_file=log_path,
+                exceptions_dict={},
+            ):
+                continue
+
+        try:
+            with pytest.raises(TimeoutExpiredError):
+                _run_until_failure()
+        finally:
+            timeout_sampler.LOGGER.removeFilter(filter=redacting_duplicate)
+
+        content = log_path.read_text(encoding="utf-8")
+        assert "secretval" not in content
+        assert "REDACTED" in content
+
+    def test_positional_only_find_caller_override(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Finding #7: _find_caller passes findCaller args positionally — a positional-only
+        # override must not crash polling, and its caller metadata must reach the records.
+        log_path = tmp_path / "find-caller.log"
+
+        def pos_only_find_caller(stack_info: bool = False, stacklevel: int = 1, /) -> tuple[str, int, str, None]:
+            return ("custom.py", 42, "custom_fn", None)
+
+        monkeypatch.setattr(timeout_sampler.LOGGER, "findCaller", pos_only_find_caller)
+        console_handler = _ListHandler()
+        timeout_sampler.LOGGER.addHandler(hdlr=console_handler)
+        try:
+            for sample in TimeoutSampler(
+                wait_timeout=1,
+                sleep=0,
+                func=lambda: True,
+                print_func_log=False,
+                log_file=log_path,
+            ):
+                if sample:
+                    break
+            captured = list(console_handler.records)
+        finally:
+            timeout_sampler.LOGGER.removeHandler(hdlr=console_handler)
+
+        assert captured
+        for record in captured:
+            assert record.pathname == "custom.py"
+            assert record.lineno == 42
+            assert record.funcName == "custom_fn"
+        assert "succeeded after" in log_path.read_text(encoding="utf-8")

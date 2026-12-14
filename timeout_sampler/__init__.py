@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import datetime
 import functools
 import inspect
@@ -85,10 +86,8 @@ def _is_same_log_path(path_a: str, path_b: str) -> bool:
         return os.path.normcase(*abs_a) == os.path.normcase(*abs_b)
 
 
-def _apply_file_filters(record: logging.LogRecord) -> logging.LogRecord | None:
-    for log_filter in list(LOGGER.filters):
-        if _DuplicateFilter is not None and isinstance(log_filter, _DuplicateFilter):
-            continue
+def _run_filters(record: logging.LogRecord, filters: Sequence[Any]) -> logging.LogRecord | None:
+    for log_filter in filters:
         filter_args = (record,)
         result = log_filter(*filter_args) if callable(log_filter) else log_filter.filter(*filter_args)
         if not result:
@@ -98,24 +97,41 @@ def _apply_file_filters(record: logging.LogRecord) -> logging.LogRecord | None:
     return record
 
 
+def _has_ancestor_file_handler(target_file: str) -> bool:
+    current: logging.Logger | None = LOGGER.parent if LOGGER.propagate else None
+    while current is not None:
+        for handler in list(current.handlers):
+            if isinstance(handler, logging.FileHandler) and _is_same_log_path(
+                path_a=handler.baseFilename, path_b=target_file
+            ):
+                return True
+        current = current.parent if current.propagate else None
+    return False
+
+
 def _find_caller(stacklevel: int) -> tuple[str, int, str, str | None]:
     # Python 3.10's logging.currentframe skips 2 extra frames via sys._getframe(3); 3.11+ uses sys._getframe(1).
     adjusted_stacklevel = stacklevel if sys.version_info < (3, 11) else stacklevel + 2
+    find_caller_args = (False, adjusted_stacklevel)
     try:
-        return LOGGER.findCaller(stack_info=False, stacklevel=adjusted_stacklevel)
-    except ValueError:
+        return LOGGER.findCaller(*find_caller_args)
+    except (TypeError, ValueError):
         return "(unknown file)", 0, "(unknown function)", None
 
 
-def _emit_to_console_handlers(
+def _dispatch_event(
     level: int,
     msg: str,
-    target_file: str | None = None,
-    caller_info: tuple[str, int, str, str | None] | None = None,
+    file_handler: logging.FileHandler | None,
+    stacklevel: int,
 ) -> None:
-    if LOGGER.disabled or not LOGGER.isEnabledFor(level=level):
+    if (
+        (file_handler is None and LOGGER.disabled)
+        or LOGGER.manager.disable >= level
+        or level < LOGGER.getEffectiveLevel()
+    ):
         return
-    fn, lno, func, sinfo = caller_info if caller_info is not None else _find_caller(stacklevel=1)
+    fn, lno, func, sinfo = _find_caller(stacklevel=stacklevel)
     record = LOGGER.makeRecord(
         name=LOGGER.name,
         level=level,
@@ -127,31 +143,58 @@ def _emit_to_console_handlers(
         func=func,
         sinfo=sinfo,
     )
-    filtered = LOGGER.filter(record=record)
-    if not filtered:
+
+    # Run all logger-level filters ONCE (excluding exact _DuplicateFilter so it never
+    # rewrites file records, while _DuplicateFilter subclasses that also redact still run).
+    all_filters = list(LOGGER.filters)
+    shared_filters = [f for f in all_filters if _DuplicateFilter is None or type(f) is not _DuplicateFilter]
+    dup_filters = [f for f in all_filters if _DuplicateFilter is not None and type(f) is _DuplicateFilter]
+
+    filtered = _run_filters(record=record, filters=shared_filters)
+    if filtered is None:
         return
-    if isinstance(filtered, logging.LogRecord):
-        record = filtered
+    record = filtered
+
+    target_file = file_handler.baseFilename if file_handler is not None else None
+    ancestor_owns_file = (
+        not LOGGER.disabled and target_file is not None and _has_ancestor_file_handler(target_file=target_file)
+    )
+
+    handled_by_file = False
+    if file_handler is not None and not ancestor_owns_file and record.levelno >= file_handler.level:
+        file_args = (record,)
+        file_handler.handle(*file_args)
+        handled_by_file = True
+
+    if LOGGER.disabled:
+        return
+
+    console_record = copy.copy(x=record)
+    console_filtered = _run_filters(record=console_record, filters=dup_filters)
+    if console_filtered is None:
+        return
+    console_record = console_filtered
+
     found = 0
     current: logging.Logger | None = LOGGER
     while current is not None:
         for handler in list(current.handlers):
             if current is LOGGER and isinstance(handler, logging.FileHandler):
                 continue
-            if (
-                target_file is not None
-                and isinstance(handler, logging.FileHandler)
-                and _is_same_log_path(path_a=handler.baseFilename, path_b=target_file)
-            ):
-                continue
             found += 1
-            if record.levelno >= handler.level:
-                handle_args = (record,)
+            if console_record.levelno >= handler.level:
+                handle_args = (console_record,)
                 handler.handle(*handle_args)
         current = current.parent if current.propagate else None
-    if found == 0 and logging.lastResort is not None and record.levelno >= logging.lastResort.level:
-        handle_args = (record,)
-        logging.lastResort.handle(*handle_args)
+
+    if (
+        found == 0
+        and not handled_by_file
+        and logging.lastResort is not None
+        and console_record.levelno >= logging.lastResort.level
+    ):
+        last_resort_args = (console_record,)
+        logging.lastResort.handle(*last_resort_args)
 
 
 def _call_success(target_logger: logging.Logger | _IterFileLogger, msg: str) -> None:
@@ -191,42 +234,14 @@ class _IterFileLogger:
     def __init__(self, file_handler: logging.FileHandler | None) -> None:
         self._file_handler: logging.FileHandler | None = file_handler
 
-    def _emit(self, level: int, msg: str, stacklevel: int = 2) -> None:
-        caller_info = _find_caller(stacklevel=stacklevel)
-        fn, lno, func, sinfo = caller_info
-        target_file = self._file_handler.baseFilename if self._file_handler is not None else None
-        if self._file_handler is not None and LOGGER.manager.disable < level and level >= LOGGER.getEffectiveLevel():
-            file_record = LOGGER.makeRecord(
-                name=LOGGER.name,
-                level=level,
-                fn=fn,
-                lno=lno,
-                msg=msg,
-                args=(),
-                exc_info=None,
-                func=func,
-                sinfo=sinfo,
-            )
-            filtered_record = _apply_file_filters(record=file_record)
-            if filtered_record is not None and filtered_record.levelno >= self._file_handler.level:
-                handle_args = (filtered_record,)
-                self._file_handler.handle(*handle_args)
-
-        _emit_to_console_handlers(
-            level=level,
-            msg=msg,
-            target_file=target_file,
-            caller_info=caller_info,
-        )
-
     def info(self, msg: str) -> None:
-        self._emit(level=logging.INFO, msg=msg)
+        _dispatch_event(level=logging.INFO, msg=msg, file_handler=self._file_handler, stacklevel=2)
 
     def warning(self, msg: str) -> None:
-        self._emit(level=logging.WARNING, msg=msg)
+        _dispatch_event(level=logging.WARNING, msg=msg, file_handler=self._file_handler, stacklevel=2)
 
     def error(self, msg: str) -> None:
-        self._emit(level=logging.ERROR, msg=msg)
+        _dispatch_event(level=logging.ERROR, msg=msg, file_handler=self._file_handler, stacklevel=2)
 
     def success(self, msg: str) -> None:
         success_level = logging.getLevelName(level="SUCCESS")
@@ -235,7 +250,7 @@ class _IterFileLogger:
             if callable(getattr(LOGGER, "success", None)) and isinstance(success_level, int)
             else logging.INFO
         )
-        self._emit(level=level, msg=msg)
+        _dispatch_event(level=level, msg=msg, file_handler=self._file_handler, stacklevel=2)
 
     def close(self) -> None:
         handler = self._file_handler
@@ -261,7 +276,6 @@ def _open_file_handler(log_file: str) -> logging.FileHandler:
         file_handler = _SafeWatchedFileHandler(filename=log_file, mode="a", encoding="utf-8")
     if formatter is not None:
         file_handler.setFormatter(fmt=formatter)
-    file_handler.setLevel(level=LOGGER.level)
     return file_handler
 
 
@@ -595,9 +609,11 @@ class TimeoutSampler:
             try:
                 file_handler = _open_file_handler(log_file=self._log_file)
             except (OSError, ValueError) as exc:
-                _emit_to_console_handlers(
+                _dispatch_event(
                     level=logging.WARNING,
                     msg=f"Failed to open log_file {self._log_file!r}: {exc}; continuing without file logging",
+                    file_handler=None,
+                    stacklevel=1,
                 )
             active_logger = _IterFileLogger(file_handler=file_handler)
         try:
