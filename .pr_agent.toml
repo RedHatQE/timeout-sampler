@@ -1,6 +1,5 @@
 [config]
 add_repo_metadata = true
-ignore_pr_title = ["^chore: bump version"]
 
 [ignore]
 glob = [
