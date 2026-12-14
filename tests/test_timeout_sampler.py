@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
+from pathlib import Path
 from typing import NoReturn
 from unittest.mock import MagicMock
 
 import pytest
 
+import timeout_sampler
 from timeout_sampler import ExceptionsDict, TimeoutExpiredError, TimeoutSampler, retry
 
 
@@ -430,6 +435,158 @@ def test_retry_decorator_with_log_context(caplog):
     assert call_count == 2
     assert "retry-check succeeded after" in caplog.text
     assert "Elapsed time:" not in caplog.text
+
+
+# issue #112: PEP 561 marker and typed @retry tests
+
+
+def test_py_typed_marker_exists():
+    """PEP 561 marker must exist inside the package directory."""
+    assert (Path(timeout_sampler.__file__).parent / "py.typed").is_file()
+
+
+def test_retry_typed_function_with_args_retries_and_returns_value():
+    """Typed @retry retries on falsy return and returns the typed truthy value."""
+    call_count = 0
+
+    @retry(wait_timeout=1.0, sleep=0.05, print_log=False)
+    def typed_func(name: str, count: int = 0) -> str:
+        """Return a greeting."""
+        nonlocal call_count
+        call_count += 1
+        if call_count < 2:
+            return ""
+        return f"{name}-{count}"
+
+    result = typed_func(name="value", count=2)
+    assert result == "value-2"
+    assert call_count == 2
+
+
+def test_retry_typed_function_retries_on_ignored_exception():
+    """Typed @retry retries on an ignored exception and returns the typed value."""
+    call_count = 0
+
+    @retry(
+        wait_timeout=1.0,
+        sleep=0.05,
+        print_log=False,
+        exceptions_dict={ConnectionError: []},
+    )
+    def typed_func(name: str) -> str:
+        """Return the name once the connection stops failing."""
+        nonlocal call_count
+        call_count += 1
+        if call_count < 2:
+            raise ConnectionError(name)
+        return name
+
+    result = typed_func(name="value")
+    assert result == "value"
+    assert call_count == 2
+
+
+def test_retry_preserves_function_metadata():
+    """functools.wraps preserves __name__, __doc__ and __wrapped__ on the decorated function."""
+
+    @retry(wait_timeout=1.0, sleep=0.05, print_log=False)
+    def documented_func(name: str) -> str:
+        """Original docstring."""
+        return name
+
+    assert documented_func.__name__ == "documented_func"
+    assert documented_func.__doc__ == "Original docstring."
+    assert documented_func.__wrapped__.__name__ == "documented_func"
+    assert documented_func.__wrapped__(name="value") == "value"
+    assert documented_func(name="value") == "value"
+
+
+def test_float_wait_timeout_and_sleep_accepted():
+    """Float wait_timeout and sleep are accepted by both @retry and TimeoutSampler."""
+
+    @retry(wait_timeout=1.0, sleep=0.05, print_log=False)
+    def typed_func(name: str) -> str:
+        """Return the name."""
+        return name
+
+    assert typed_func(name="value") == "value"
+
+    for sample in TimeoutSampler(wait_timeout=1.0, sleep=0.05, func=lambda: True, print_log=False):
+        assert sample is True
+        break
+
+
+def test_retry_typed_function_never_truthy_raises_timeout_expired_error():
+    """Typed @retry that never returns truthy raises TimeoutExpiredError."""
+
+    @retry(wait_timeout=1.0, sleep=0, print_log=False)
+    def never_truthy(name: str) -> str:
+        """Never return a truthy value."""
+        return ""
+
+    with pytest.raises(TimeoutExpiredError):
+        never_truthy(name="value")
+
+
+VALID_RETRY_SOURCE = """
+from timeout_sampler import retry
+
+
+@retry(wait_timeout=1.0, sleep=0.1, print_log=False)
+def greet(name: str, count: int = 1) -> str:
+    return f"hello {name} and {count}"
+
+
+result: str = greet("world", count=2)
+"""
+
+INVALID_RETRY_SOURCE = """
+from timeout_sampler import retry
+
+
+@retry(wait_timeout=1.0, sleep=0.1, print_log=False)
+def greet(name: str, count: int = 1) -> str:
+    return f"hello {name} and {count}"
+
+
+result: int = greet(42, count=2)
+"""
+
+
+def test_retry_mypy_disallow_untyped_decorators(tmp_path):
+    """Typed @retry passes mypy --disallow-untyped-decorators; type errors are still reported."""
+    mypy_bin = shutil.which(cmd="mypy")
+    uvx_bin = shutil.which(cmd="uvx")
+    if mypy_bin is None and uvx_bin is None:
+        pytest.skip("mypy (or uvx to run it) not found on PATH")
+
+    mypy_cmd = [mypy_bin] if mypy_bin else [uvx_bin, "mypy"]
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+
+    valid_file = tmp_path / "valid_retry.py"
+    valid_file.write_text(data=VALID_RETRY_SOURCE)
+    invalid_file = tmp_path / "invalid_retry.py"
+    invalid_file.write_text(data=INVALID_RETRY_SOURCE)
+
+    def _run_mypy(target: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            args=mypy_cmd + ["--disallow-untyped-decorators", "--no-error-summary", str(target)],
+            cwd=repo_root,
+            env={**os.environ, "MYPYPATH": str(repo_root)},
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+
+    valid_result = _run_mypy(target=valid_file)
+    assert valid_result.returncode == 0, valid_result.stdout + valid_result.stderr
+
+    invalid_result = _run_mypy(target=invalid_file)
+    invalid_output = invalid_result.stdout + invalid_result.stderr
+    assert invalid_result.returncode != 0
+    assert "arg-type" in invalid_output
+    assert "assignment" in invalid_output
+    assert "Untyped decorator" not in invalid_output
 
 
 # callable filter tests
