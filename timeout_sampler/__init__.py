@@ -51,7 +51,6 @@ class TimeoutExpiredError(Exception):
         self.value = value
         self.last_exp = last_exp
         self.elapsed_time = elapsed_time
-        # Number of times `func` was called, and how many of those calls raised, per exception class name.
         self.attempts = attempts
         self.exception_counts: dict[str, int] = dict(exception_counts or {})
 

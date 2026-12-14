@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import re
 from collections import Counter
 from typing import NoReturn
@@ -884,17 +885,47 @@ def test_timeout_error_reports_exception_counts_per_type():
     assert error_info.value.exception_counts == {"ConnectionError": len(calls) - 1, "ValueError": 1}
 
 
-def test_non_retried_exception_reports_attempts():
-    """An exception that is not retried is reported after a single attempt."""
+def test_non_retried_exception_reports_attempts(caplog):
+    """An exception that is not retried is reported after a single attempt, without the timeout summary line."""
 
     def _raise_connection_error():
         raise ConnectionError("ssh down")
 
     with pytest.raises(TimeoutExpiredError) as error_info:
-        _run_sampler_until_timeout(func=_raise_connection_error, exceptions_dict={ValueError: []})
+        _run_sampler_until_timeout(func=_raise_connection_error, exceptions_dict={ValueError: []}, print_log=True)
 
     assert error_info.value.attempts == 1
     assert error_info.value.exception_counts == {"ConnectionError": 1}
+    assert "failed after" in caplog.text
+    assert "attempts:" not in caplog.text
+
+
+def test_timeout_expired_error_defaults_keep_backward_compatibility():
+    """Existing callers that build the error without the new arguments get empty counts."""
+    last_exp = ValueError("boom")
+
+    error = TimeoutExpiredError(value="msg", last_exp=last_exp, elapsed_time=1.5)
+
+    assert error.last_exp is last_exp
+    assert error.elapsed_time == pytest.approx(1.5)
+    assert error.attempts == 0
+    assert error.exception_counts == {}
+    assert str(error) == "Timed Out: msg.\nElapsed time: 1.5 [0:00:01.500000]"
+    # New parameters are only appended, so positional callers of the old signature keep working.
+    assert list(inspect.signature(TimeoutExpiredError).parameters)[:3] == ["value", "last_exp", "elapsed_time"]
+
+
+@pytest.mark.parametrize("counts_type", [Counter, dict])
+def test_timeout_expired_error_copies_exception_counts(counts_type):
+    """The error keeps a plain dict copy, so later changes to the caller's mapping do not leak into it."""
+    counts = counts_type(ValueError=2)
+
+    error = TimeoutExpiredError(value="msg", attempts=3, exception_counts=counts)
+    counts["KeyError"] = 1
+
+    assert type(error.exception_counts) is dict
+    assert error.exception_counts == {"ValueError": 2}
+    assert error.attempts == 3
 
 
 def test_timeout_with_no_attempts_logs_no_summary_line(caplog):
