@@ -589,9 +589,12 @@ def greet(name: str, sleep: int = 1) -> str:
 
 
 result: int = greet(42, sleep=2)
-sampler_bad = TimeoutSampler(
-    wait_timeout=1.0, sleep=0.1, func=greet, exceptions_dict={int: ["boom"]}, print_log=False
-)
+sampler_bad = TimeoutSampler(wait_timeout=1.0, sleep=0.1, func=greet, exceptions_dict={int: ["boom"]})
+
+
+@retry(wait_timeout=1.0, sleep=0.1, exceptions_dict={int: ["boom"]})  # retry_bad
+def greet_bad_excs(name: str) -> str:
+    return name
 """
 
 
@@ -643,29 +646,50 @@ def test_retry_mypy_disallow_untyped_decorators(tmp_path):
         text=True,
     )
 
-    mypy_bin = shutil.which(cmd="mypy")
     uvx_bin = shutil.which(cmd="uvx")
-    if mypy_bin is not None:
-        mypy_cmd = [mypy_bin]
-    elif uvx_bin is not None:
-        mypy_cmd = [uvx_bin, "mypy==2.4.1"]  # pinned to match .pre-commit-config.yaml
-        probe = subprocess.run(args=mypy_cmd + ["--version"], capture_output=True, check=False, text=True)
-        if probe.returncode != 0:
-            pytest.skip(f"pinned mypy unavailable (offline?): {probe.stderr}")
-    else:
-        pytest.skip("mypy (or uvx to run it) not found on PATH")
+    mypy_cmd = None
+    if uvx_bin is not None:
+        pinned_mypy = [uvx_bin, "mypy==2.4.1"]  # pinned to match .pre-commit-config.yaml
+        probe = subprocess.run(args=pinned_mypy + ["--version"], capture_output=True, check=False, text=True)
+        if probe.returncode == 0:
+            mypy_cmd = pinned_mypy
+    if mypy_cmd is None:
+        mypy_bin = shutil.which(cmd="mypy")
+        if mypy_bin is not None:
+            ver = subprocess.run(args=[mypy_bin, "--version"], capture_output=True, check=False, text=True)
+            version_match = re.search(pattern=r"mypy\s+(\d+)\.(\d+)", string=ver.stdout)
+            if (
+                ver.returncode == 0
+                and version_match is not None
+                and (int(version_match.group(1)), int(version_match.group(2))) >= (1, 15)
+            ):
+                mypy_cmd = [mypy_bin]
+    if mypy_cmd is None:
+        pytest.skip("mypy >= 1.15 (or pinned uvx mypy==2.4.1) unavailable")
 
     valid_file = tmp_path / "valid_retry.py"
     valid_file.write_text(data=VALID_RETRY_SOURCE)
     invalid_file = tmp_path / "invalid_retry.py"
     invalid_file.write_text(data=INVALID_RETRY_SOURCE)
 
-    clean_env = {k: v for k, v in os.environ.items() if k not in {"MYPYPATH", "PYTHONPATH"}}
+    mypy_ini = tmp_path / "mypy.ini"
+    mypy_ini.write_text(data="[mypy]\n")
+
+    clean_env = {k: v for k, v in os.environ.items() if k not in {"MYPYPATH", "PYTHONPATH", "MYPY_CONFIG_FILE_DIR"}}
 
     def _run_mypy(target: Path) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             args=mypy_cmd
-            + ["--python-executable", str(venv_py), "--disallow-untyped-decorators", "--no-error-summary", str(target)],
+            + [
+                "--config-file",
+                str(mypy_ini),
+                "--show-error-codes",
+                "--python-executable",
+                str(venv_py),
+                "--disallow-untyped-decorators",
+                "--no-error-summary",
+                str(target),
+            ],
             cwd=tmp_path,
             env=clean_env,
             capture_output=True,
@@ -679,9 +703,14 @@ def test_retry_mypy_disallow_untyped_decorators(tmp_path):
     invalid_result = _run_mypy(target=invalid_file)
     invalid_output = invalid_result.stdout + invalid_result.stderr
     assert invalid_result.returncode != 0
-    assert "arg-type" in invalid_output
-    assert "assignment" in invalid_output
-    assert "type-var" in invalid_output
+    invalid_lines = INVALID_RETRY_SOURCE.splitlines()
+    sampler_bad_line = next(i + 1 for i, line in enumerate(invalid_lines) if "sampler_bad = " in line)
+    retry_bad_line = next(i + 1 for i, line in enumerate(invalid_lines) if "# retry_bad" in line)
+    error_lines = invalid_output.splitlines()
+    assert any("[arg-type]" in line for line in error_lines)
+    assert any("[assignment]" in line for line in error_lines)
+    assert any(f":{sampler_bad_line}:" in line and "[type-var]" in line for line in error_lines)
+    assert any(f":{retry_bad_line}:" in line and "[type-var]" in line for line in error_lines)
     assert "Untyped decorator" not in invalid_output
     assert "import-untyped" not in invalid_output
 
