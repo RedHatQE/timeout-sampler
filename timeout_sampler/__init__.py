@@ -33,8 +33,10 @@ class TimeoutExpiredError(Exception):
         last_exp (Exception | None): Last exception raised by `func`, if any.
         elapsed_time (float | None): Seconds elapsed when the error was raised.
         attempts (int): Number of times `func` was called. 0 when the error was built without this information.
-        exception_counts (dict[str, int]): Number of calls that raised, per exception class name (the short
-            class name, so same-named classes from different modules are counted together).
+        exception_counts (dict[str, int]): Number of exceptions caught while sampling, per exception class name
+            (the short class name, so same-named classes from different modules are counted together). These
+            are normally raised by `func`; an exception thrown into the generator by the caller or raised by
+            the retry sleep is counted as well, like `last_exp`.
     """
 
     def __init__(
