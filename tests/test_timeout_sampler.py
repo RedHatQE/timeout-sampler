@@ -895,17 +895,31 @@ def test_timeout_expired_error_cause_follows_final_attempt(first_call_raises, ex
 def test_retry_decorator_does_not_chain_stale_exception():
     """The `retry` decorator goes through the same path and also ignores an exception from an earlier attempt."""
 
+    flaky = _raise_once_then_return_falsy()
+
     @retry(wait_timeout=1, sleep=0.05, exceptions_dict={ConnectionError: []}, print_log=False)
     def _decorated():
-        return _flaky()
-
-    _flaky = _raise_once_then_return_falsy()
+        return flaky()
 
     with pytest.raises(TimeoutExpiredError) as error_info:
         _decorated()
 
     assert error_info.value.__cause__ is None
     assert isinstance(error_info.value.last_exp, ConnectionError)
+
+
+def test_retry_decorator_chains_final_attempt_exception():
+    """The `retry` decorator chains the exception raised by the final attempt as the cause of the timeout."""
+
+    @retry(wait_timeout=1, sleep=0.05, exceptions_dict={ConnectionError: []}, print_log=False)
+    def _always_fails():
+        raise ConnectionError("ssh down")
+
+    with pytest.raises(TimeoutExpiredError) as error_info:
+        _always_fails()
+
+    assert isinstance(error_info.value.__cause__, ConnectionError)
+    assert error_info.value.__cause__ is error_info.value.last_exp
 
 
 def test_timeout_expired_error_keeps_caller_context_after_earlier_exception():
@@ -961,8 +975,10 @@ def test_sampler_does_not_keep_previous_result_alive_while_retrying():
         ):
             del sample
 
-    with pytest.raises(TimeoutExpiredError):
+    with pytest.raises(TimeoutExpiredError) as error_info:
         _sampler()
 
+    # `error_info` stays alive here, so the chained traceback (and the frame it references) is still reachable.
+    assert isinstance(error_info.value.__cause__, ConnectionError)
     assert first_result_refs[0]() is None
     assert leaked == []

@@ -295,7 +295,7 @@ class TimeoutSampler:
             any: Return value from `func`
 
         Raises:
-            TimeoutExpiredError: if `func` takes longer than `wait_timeout` seconds to return a value,
+            TimeoutExpiredError: when `wait_timeout` expires while iterating,
                 or `func` raises an exception that is not ignored by `exceptions_dict`.
                 The error is chained (`__cause__`) to the exception raised by the final attempt, if any.
                 If the final attempt returned normally, there is no `__cause__`; the last exception seen
@@ -487,7 +487,8 @@ def retry(
 
     Raises:
         TimeoutExpiredError: When the decorated function fails to return a truthy value
-            within the specified wait_timeout.
+            within the specified wait_timeout. For when `__cause__` is set on this error, see
+            `TimeoutSampler.__iter__`.
 
     Example:
         from timeout_sampler import retry
