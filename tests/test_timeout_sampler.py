@@ -531,9 +531,10 @@ def test_retry_typed_function_never_truthy_raises_timeout_expired_error():
 
 
 VALID_RETRY_SOURCE = """
-from timeout_sampler import TimeoutSampler, retry
+from timeout_sampler import ExceptionsDict, TimeoutSampler, retry
 
 excs: dict[type[Exception], list[str]] = {ValueError: ["boom"]}
+excs_alias: ExceptionsDict = ExceptionsDict({ValueError: ["boom"]})
 
 
 @retry(wait_timeout=1.0, sleep=0.1, print_log=False)
@@ -551,6 +552,7 @@ def greet_with_excs(name: str, sleep: int = 1) -> str:
 
 excs_result: str = greet_with_excs("world", sleep=2)
 sampler = TimeoutSampler(wait_timeout=1.0, sleep=0.1, func=greet, exceptions_dict=excs, print_log=False)
+sampler_alias = TimeoutSampler(wait_timeout=1.0, sleep=0.1, func=greet, exceptions_dict=excs_alias, print_log=False)
 """
 
 INVALID_RETRY_SOURCE = """
@@ -582,7 +584,18 @@ def test_retry_mypy_disallow_untyped_decorators(tmp_path):
         text=True,
     )
     if build.returncode != 0:
-        pytest.skip(f"wheel build failed (offline?): {build.stderr}")
+        network_indicators = (
+            "failed to fetch",
+            "failed to download",
+            "dns",
+            "network",
+            "connection",
+            "timed out",
+            "offline",
+        )
+        if any(indicator in build.stderr.lower() for indicator in network_indicators):
+            pytest.skip(f"wheel build failed (offline): {build.stderr}")
+        pytest.fail(f"wheel build failed:\n{build.stdout}\n{build.stderr}")
 
     wheel = next(dist_dir.glob("*.whl"))
     with zipfile.ZipFile(wheel) as zf:
@@ -620,11 +633,14 @@ def test_retry_mypy_disallow_untyped_decorators(tmp_path):
     invalid_file = tmp_path / "invalid_retry.py"
     invalid_file.write_text(data=INVALID_RETRY_SOURCE)
 
+    clean_env = {k: v for k, v in os.environ.items() if k not in {"MYPYPATH", "PYTHONPATH"}}
+
     def _run_mypy(target: Path) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             args=mypy_cmd
             + ["--python-executable", str(venv_py), "--disallow-untyped-decorators", "--no-error-summary", str(target)],
             cwd=tmp_path,
+            env=clean_env,
             capture_output=True,
             check=False,
             text=True,
@@ -642,12 +658,19 @@ def test_retry_mypy_disallow_untyped_decorators(tmp_path):
     assert "import-untyped" not in invalid_output
 
 
+def test_exceptions_dict_alias_constructs_concrete_dict():
+    """Exported ExceptionsDict alias must construct plain dict instances at runtime (backward compatibility)."""
+    assert type(ExceptionsDict()) is dict
+    assert type(ExceptionsDict({StatusError: ["502"]})) is dict
+    assert ExceptionsDict({ValueError: ["boom"]}) == {ValueError: ["boom"]}
+
+
 def test_retry_kwargs_colliding_with_sampler_init_params(caplog):
     """@retry passes colliding kwargs to the wrapped function and still retries properly."""
     calls = []
 
     @retry(
-        wait_timeout=5.0,
+        wait_timeout=1.0,
         sleep=0,
         exceptions_dict={ValueError: ["temporary"]},
         print_log=True,

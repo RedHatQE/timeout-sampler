@@ -16,8 +16,10 @@ R = TypeVar("R")
 
 # A filter for matching exceptions: a substring to match against str(exception) or a callable returning True to ignore.
 ExceptionFilter = str | Callable[[Exception], bool]
-# Mapping of exception classes to their filter sequences. An empty sequence ignores all instances of that exception.
-ExceptionsDict = Mapping[type[Exception], Sequence[ExceptionFilter]]
+# Concrete mapping of exception classes to their filter lists.
+ExceptionsDict = dict[type[Exception], list[ExceptionFilter]]
+# Input type accepted by TimeoutSampler and retry (covariant in filter sequences so dict[type[Exception], list[str]] is accepted).
+_ExceptionsMapping = Mapping[type[Exception], Sequence[ExceptionFilter]]
 
 __all__ = ["ExceptionFilter", "ExceptionsDict", "TimeoutExpiredError", "TimeoutSampler", "TimeoutWatch", "retry"]
 
@@ -94,8 +96,9 @@ class TimeoutSampler:
         wait_timeout (float): Time in seconds to wait for func to return a value equating to True
         sleep (float): Time in seconds between calls to func
         func (Callable): to be wrapped by TimeoutSampler
-        exceptions_dict (ExceptionsDict): Exception handling definition. Mapping whose keys are exception classes
-            to match (using isinstance) and whose values are sequences of filters — strings (matched against
+        exceptions_dict (Mapping[type[Exception], Sequence[ExceptionFilter]] | None): Exception handling definition
+            (including `ExceptionsDict` and `dict[type[Exception], list[str]]`). Mapping whose keys are exception
+            classes to match (using isinstance) and whose values are sequences of filters — strings (matched against
             str(exception)) or callables (invoked with the exception, returning True to ignore/retry). An empty
             sequence ignores all instances of that exception. See the format example above.
         print_log (bool): Log the startup waiting line and a final outcome line (succeeded / failed / timed out).
@@ -125,7 +128,7 @@ class TimeoutSampler:
         wait_timeout: float,
         sleep: float,
         func: Callable[..., Any],
-        exceptions_dict: ExceptionsDict | None = None,
+        exceptions_dict: _ExceptionsMapping | None = None,
         print_log: bool = True,
         print_func_log: bool = True,
         print_func_args: bool = True,
@@ -150,20 +153,20 @@ class TimeoutSampler:
         else:
             self.sensitive_keys = self._DEFAULT_SENSITIVE_KEYS
         self.log_context = log_context
-        self.exceptions_dict: dict[type[Exception], list[ExceptionFilter]] = self._validate_exceptions_dict(
+        self.exceptions_dict: ExceptionsDict = self._validate_exceptions_dict(
             exceptions_dict=exceptions_dict if exceptions_dict is not None else {Exception: []}
         )
 
     @staticmethod
-    def _validate_exceptions_dict(exceptions_dict: ExceptionsDict) -> dict[type[Exception], list[ExceptionFilter]]:
+    def _validate_exceptions_dict(exceptions_dict: _ExceptionsMapping) -> ExceptionsDict:
         """Validate and return a defensive copy of exceptions_dict.
 
         Args:
-            exceptions_dict (ExceptionsDict): Exception handling definition (Mapping of exception
-                subclasses to filter sequences) to validate.
+            exceptions_dict (Mapping[type[Exception], Sequence[ExceptionFilter]]): Exception handling definition
+                (Mapping of exception subclasses to filter sequences) to validate.
 
         Returns:
-            dict[type[Exception], list[ExceptionFilter]]: A validated defensive copy of the input.
+            ExceptionsDict: A validated defensive copy of the input.
 
         Raises:
             TypeError: If exceptions_dict isn't a Mapping, keys aren't Exception subclasses,
@@ -455,7 +458,7 @@ class TimeoutWatch:
 def retry(
     wait_timeout: float,
     sleep: float,
-    exceptions_dict: ExceptionsDict | None = None,
+    exceptions_dict: _ExceptionsMapping | None = None,
     print_log: bool = True,
     print_func_log: bool = True,
     print_func_args: bool = True,
@@ -468,7 +471,8 @@ def retry(
     Args:
         wait_timeout (float): Time in seconds to wait for func to return a value equating to True
         sleep (float): Time in seconds between calls to func
-        exceptions_dict (ExceptionsDict | None): Exception handling definition
+        exceptions_dict (Mapping[type[Exception], Sequence[ExceptionFilter]] | None): Exception handling definition
+            (including `ExceptionsDict` and `dict[type[Exception], list[str]]`)
         print_log (bool): Log the startup waiting line and a final outcome line
         print_func_log (bool): Add function call info to the startup waiting log
         print_func_args (bool): Include function arguments in log

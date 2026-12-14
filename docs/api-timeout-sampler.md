@@ -13,7 +13,7 @@ TimeoutSampler(
     wait_timeout: float,
     sleep: float,
     func: Callable[..., Any],
-    exceptions_dict: ExceptionsDict | None = None,
+    exceptions_dict: Mapping[type[Exception], Sequence[ExceptionFilter]] | None = None,
     print_log: bool = True,
     print_func_log: bool = True,
     print_func_args: bool = True,
@@ -31,7 +31,7 @@ TimeoutSampler(
 | `wait_timeout` | `float` | *(required)* | Maximum time in seconds to poll `func` before raising `TimeoutExpiredError`. |
 | `sleep` | `float` | *(required)* | Time in seconds to sleep between successive calls to `func`. |
 | `func` | `Callable[..., Any]` | *(required)* | The function to poll. Called as `func(*func_args, **func_kwargs)` on each iteration. |
-| `exceptions_dict` | `ExceptionsDict \| None` | `None` | Map of exception classes to sequences of filters. Filters can be strings (matched as substrings of `str(exception)`) or callables (invoked with the exception instance, returning truthy to ignore). When `None`, defaults to `{Exception: []}` (all exceptions ignored). See [How Exception Matching Works](exception-matching-logic.html). |
+| `exceptions_dict` | `Mapping[type[Exception], Sequence[ExceptionFilter]] \| None` | `None` | Map of exception classes to filter sequences. Accepts `ExceptionsDict`, `dict[type[Exception], list[str]]`, or any mapping of exception classes to filter sequences. Filters can be strings (matched as substrings of `str(exception)`) or callables (invoked with the exception instance, returning truthy to ignore). When `None`, defaults to `{Exception: []}` (all exceptions ignored). See [How Exception Matching Works](exception-matching-logic.html). |
 | `print_log` | `bool` | `True` | Log a startup "Waiting for…" message and a final outcome line (succeeded / failed / timed out). |
 | `print_func_log` | `bool` | `True` | Include function module and name in the startup log message. |
 | `print_func_args` | `bool` | `True` | Include `func_args` and `func_kwargs` in the log when `print_func_log` is `True`. |
@@ -248,7 +248,7 @@ These methods are not part of the public API but are documented for contributor 
 
 ```python
 @staticmethod
-_validate_exceptions_dict(exceptions_dict: ExceptionsDict) -> dict[type[Exception], list[ExceptionFilter]]
+_validate_exceptions_dict(exceptions_dict: Mapping[type[Exception], Sequence[ExceptionFilter]]) -> ExceptionsDict
 ```
 
 Validates and returns a defensive copy of `exceptions_dict`. Called during `__init__`.
@@ -405,7 +405,7 @@ from timeout_sampler import ExceptionFilter, ExceptionsDict
 | Alias | Definition | Description |
 |---|---|---|
 | `ExceptionFilter` | `str \| Callable[[Exception], bool]` | A single filter item — either a substring to match against `str(exception)` or a callable that receives the exception and returns truthy to ignore. |
-| `ExceptionsDict` | `Mapping[type[Exception], Sequence[ExceptionFilter]]` | Mapping of exception classes to sequences of their filters. Used as the type for the `exceptions_dict` parameter. |
+| `ExceptionsDict` | `dict[type[Exception], list[ExceptionFilter]]` | Concrete dict alias mapping exception classes to lists of their filters — constructible at runtime. `TimeoutSampler` and `retry` accept any `Mapping[type[Exception], Sequence[ExceptionFilter]]` for the `exceptions_dict` parameter. |
 
 ## Related Pages
 
