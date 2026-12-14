@@ -61,7 +61,7 @@ The decorator returns the first **truthy** value returned by the decorated funct
 
 | Exception | Condition |
 |---|---|
-| [`TimeoutExpiredError`](api-exceptions.html) | Raised when the decorated function does not return a truthy value within `wait_timeout` seconds, or when an unmatched exception is raised by the function. |
+| [`TimeoutExpiredError`](api-exceptions.html) | Raised when the decorated function does not return a truthy value within `wait_timeout` seconds, or when an unmatched exception is raised by the function. Chained (`__cause__`) to the exception raised by the final attempt, if any; see [Exception Chaining](api-exceptions.html). |
 
 > **Warning:** When `exceptions_dict` is `None` (the default), the internal `TimeoutSampler` uses `{Exception: []}`, which silently catches **all** exceptions during polling. Pass an explicit empty dict `{}` to let every exception propagate immediately.
 

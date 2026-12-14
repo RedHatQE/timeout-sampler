@@ -126,6 +126,37 @@ Last exception: ConnectionError: connection refused.
 Elapsed time: 4.02 [0:00:04.020000]
 ```
 
+## Exception Chaining (`__cause__`)
+
+When the exception raised by the **final** attempt of `func` is what ended the wait, `TimeoutExpiredError` is chained to it (`raise ... from`). `__cause__` then holds the original exception, and its traceback is shown above the `TimeoutExpiredError` in the failure output.
+
+| Scenario | `__cause__` | `last_exp` |
+|---|---|---|
+| The final attempt raised an exception (retried until the timeout, or not matched by `exceptions_dict` and re-raised immediately) | That exception | That exception |
+| The final attempt returned normally, after an earlier retried exception | `None` | The earlier exception |
+| `func` never raised | `None` | `None` |
+
+> **Note:** `last_exp` is the last exception *seen*, so it can come from an earlier attempt. `__cause__` is only set from the final attempt, so an exception from an earlier attempt is never reported as the cause of the timeout. `str(exp)` and the `[last exception: ...]` log line name `last_exp` in all cases.
+
+```python
+from timeout_sampler import TimeoutSampler, TimeoutExpiredError
+
+try:
+    for sample in TimeoutSampler(
+        wait_timeout=5,
+        sleep=1,
+        func=my_flaky_function,
+        exceptions_dict={ConnectionError: []},
+    ):
+        if sample:
+            break
+except TimeoutExpiredError as exp:
+    if exp.__cause__ is not None:
+        print(f"Failed on the final attempt with: {exp.__cause__!r}")
+    elif exp.last_exp is not None:
+        print(f"Last exception seen on an earlier attempt: {exp.last_exp!r}")
+```
+
 ## When `elapsed_time` Is Set vs. `None`
 
 | Scenario | `elapsed_time` | `last_exp` |

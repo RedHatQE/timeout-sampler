@@ -87,7 +87,7 @@ def __iter__(self) -> Any
 
 **Yields:** The return value of `func` on each successful call.
 
-**Raises:** [`TimeoutExpiredError`](api-exceptions.html) when the elapsed time exceeds `wait_timeout`.
+**Raises:** [`TimeoutExpiredError`](api-exceptions.html) when `wait_timeout` expires while iterating, or when `func` raises an exception that is not ignored by `exceptions_dict`. The error is chained (`__cause__`) to the exception raised by the final attempt, if any. If the final attempt returned normally there is no `__cause__`; an exception from an earlier attempt is still available as `last_exp`.
 
 ### Iteration Lifecycle
 
@@ -324,11 +324,12 @@ _get_exception_log(self, exp: Exception | None = None) -> str
 
 `TimeoutSampler` raises only one exception type: [`TimeoutExpiredError`](api-exceptions.html).
 
-| Condition | `last_exp` | `elapsed_time` |
-|---|---|---|
-| Timeout expires with no exception from `func` | `None` | `None` |
-| Timeout expires after ignored exceptions | Last ignored `Exception` instance | `None` |
-| Exception not matched by `exceptions_dict` | The unmatched `Exception` instance | Seconds elapsed at time of exception |
+| Condition | `last_exp` | `__cause__` | `elapsed_time` |
+|---|---|---|---|
+| Timeout expires with no exception from `func` | `None` | `None` | `None` |
+| Timeout expires after ignored exceptions, and the final attempt raised | Last ignored `Exception` instance | The same exception | `None` |
+| Timeout expires after an ignored exception, but the final attempt returned normally | The earlier ignored `Exception` instance | `None` | `None` |
+| Exception not matched by `exceptions_dict` | The unmatched `Exception` instance | The same exception | Seconds elapsed at time of exception |
 
 See [TimeoutExpiredError Reference](api-exceptions.html) for the full attribute and string-representation reference.
 
