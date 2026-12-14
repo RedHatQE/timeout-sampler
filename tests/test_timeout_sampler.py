@@ -3118,3 +3118,47 @@ class TestLoggingSupport:
 
         assert "Waiting for" in rotated_path.read_text(encoding="utf-8")
         assert "rotate-ancestor succeeded after" in log_path.read_text(encoding="utf-8")
+
+    def test_rotated_ancestor_handler_preserves_redaction_in_replacement_file(self, tmp_path: Path) -> None:
+        # Finding 52ea977f: after external rotation the stale ancestor handler no longer receives records,
+        # but its redaction filter must still apply to the record written to the replacement file.
+        log_path = tmp_path / "rotate-redact.log"
+        rotated_path = tmp_path / "rotate-redact.log.1"
+        root_file_handler = logging.FileHandler(filename=log_path, mode="a", encoding="utf-8")
+        root_file_handler.addFilter(filter=RedactingFilter(patterns=["password"]))
+        root = logging.getLogger()
+        root.addHandler(hdlr=root_file_handler)
+        original_propagate = timeout_sampler.LOGGER.propagate
+        timeout_sampler.LOGGER.propagate = True
+        calls = iter(range(2))
+
+        def func() -> bool:
+            if next(calls) == 1:
+                raise ValueError("password=rotsecret99")  # pragma: allowlist secret
+            return False
+
+        iterator = iter(
+            TimeoutSampler(
+                wait_timeout=2,
+                sleep=0,
+                func=func,
+                exceptions_dict={},
+                log_file=log_path,
+                log_context="rotate-redact",
+            )
+        )
+        try:
+            assert not next(iterator)  # Startup log written while the ancestor still matches the active file.
+            os.replace(src=log_path, dst=rotated_path)
+            with pytest.raises(TimeoutExpiredError):
+                next(iterator)  # Non-retried failure is logged to the replacement file.
+        finally:
+            timeout_sampler.LOGGER.propagate = original_propagate
+            root.removeHandler(hdlr=root_file_handler)
+            root_file_handler.close()
+
+        assert log_path.exists()
+        content = log_path.read_text(encoding="utf-8")
+        assert "failed after" in content
+        assert "*****" in content
+        assert "rotsecret99" not in content

@@ -121,17 +121,21 @@ def _is_handler_writing_active_file(handler: logging.FileHandler, target_file: s
     return (stream_stat.st_dev, stream_stat.st_ino) == (path_stat.st_dev, path_stat.st_ino)
 
 
-def _get_active_ancestor_file_handlers(target_file: str) -> list[logging.FileHandler]:
-    matching: list[logging.FileHandler] = []
+def _get_ancestor_file_handlers(target_file: str) -> tuple[list[logging.FileHandler], list[logging.FileHandler]]:
+    active: list[logging.FileHandler] = []
+    stale: list[logging.FileHandler] = []
     current: logging.Logger | None = LOGGER.parent if LOGGER.propagate else None
     while current is not None:
         for handler in list(current.handlers):
-            if isinstance(handler, logging.FileHandler) and _is_handler_writing_active_file(
-                handler=handler, target_file=target_file
+            if isinstance(handler, logging.FileHandler) and _is_same_log_path(
+                path_a=handler.baseFilename, path_b=target_file
             ):
-                matching.append(handler)
+                if _is_handler_writing_active_file(handler=handler, target_file=target_file):
+                    active.append(handler)
+                else:
+                    stale.append(handler)
         current = current.parent if current.propagate else None
-    return matching
+    return active, stale
 
 
 def _find_caller(stacklevel: int) -> tuple[str, int, str, str | None]:
@@ -198,8 +202,8 @@ def _dispatch_event(
             console_record.msg = file_record.msg
 
     target_file = file_handler.baseFilename if file_handler is not None else None
-    active_ancestor_files = (
-        [] if (LOGGER.disabled or target_file is None) else _get_active_ancestor_file_handlers(target_file=target_file)
+    active_ancestor_files, stale_ancestor_files = (
+        ([], []) if (LOGGER.disabled or target_file is None) else _get_ancestor_file_handlers(target_file=target_file)
     )
 
     handled_by_file = False
@@ -210,20 +214,29 @@ def _dispatch_event(
                 ancestor_handler.handle(*ancestor_args)
         handled_by_file = True
     elif file_handler is not None and file_record.levelno >= file_handler.level:
-        file_args = (file_record,)
-        file_handler.handle(*file_args)
+        stale_filters = [
+            f
+            for stale_handler in stale_ancestor_files
+            for f in list(stale_handler.filters)
+            if _DuplicateFilter is None or type(f) is not _DuplicateFilter
+        ]
+        replacement_record = _run_filters(record=file_record, filters=stale_filters) if stale_filters else file_record
+        if replacement_record is not None:
+            file_args = (replacement_record,)
+            file_handler.handle(*file_args)
         handled_by_file = True
 
     if console_record is None:
         return
 
-    found = len(active_ancestor_files)
+    handled_ancestors = [*active_ancestor_files, *stale_ancestor_files]
+    found = len(handled_ancestors)
     current: logging.Logger | None = LOGGER
     while current is not None:
         for handler in list(current.handlers):
             if current is LOGGER and isinstance(handler, logging.FileHandler):
                 continue
-            if handler in active_ancestor_files:
+            if handler in handled_ancestors:
                 continue
             found += 1
             if console_record.levelno >= handler.level:
