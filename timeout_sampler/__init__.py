@@ -13,13 +13,12 @@ LOGGER = get_logger(name=__name__)
 
 P = ParamSpec("P")
 R = TypeVar("R")
+_E = TypeVar("_E", bound=Exception)
 
 # A filter for matching exceptions: a substring to match against str(exception) or a callable returning True to ignore.
 ExceptionFilter = str | Callable[[Exception], bool]
 # Concrete mapping of exception classes to their filter lists.
 ExceptionsDict = dict[type[Exception], list[ExceptionFilter]]
-# Input type accepted by TimeoutSampler and retry (covariant in filter sequences so dict[type[Exception], list[str]] is accepted).
-_ExceptionsMapping = Mapping[type[Exception], Sequence[ExceptionFilter]]
 
 __all__ = ["ExceptionFilter", "ExceptionsDict", "TimeoutExpiredError", "TimeoutSampler", "TimeoutWatch", "retry"]
 
@@ -128,7 +127,7 @@ class TimeoutSampler:
         wait_timeout: float,
         sleep: float,
         func: Callable[..., Any],
-        exceptions_dict: _ExceptionsMapping | None = None,
+        exceptions_dict: Mapping[type[_E], Sequence[ExceptionFilter]] | None = None,
         print_log: bool = True,
         print_func_log: bool = True,
         print_func_args: bool = True,
@@ -153,12 +152,14 @@ class TimeoutSampler:
         else:
             self.sensitive_keys = self._DEFAULT_SENSITIVE_KEYS
         self.log_context = log_context
-        self.exceptions_dict: ExceptionsDict = self._validate_exceptions_dict(
-            exceptions_dict=exceptions_dict if exceptions_dict is not None else {Exception: []}
+        self.exceptions_dict: ExceptionsDict = (
+            self._validate_exceptions_dict(exceptions_dict=exceptions_dict)
+            if exceptions_dict is not None
+            else self._validate_exceptions_dict(exceptions_dict={Exception: []})
         )
 
     @staticmethod
-    def _validate_exceptions_dict(exceptions_dict: _ExceptionsMapping) -> ExceptionsDict:
+    def _validate_exceptions_dict(exceptions_dict: Mapping[type[_E], Sequence[ExceptionFilter]]) -> ExceptionsDict:
         """Validate and return a defensive copy of exceptions_dict.
 
         Args:
@@ -458,7 +459,7 @@ class TimeoutWatch:
 def retry(
     wait_timeout: float,
     sleep: float,
-    exceptions_dict: _ExceptionsMapping | None = None,
+    exceptions_dict: Mapping[type[_E], Sequence[ExceptionFilter]] | None = None,
     print_log: bool = True,
     print_func_log: bool = True,
     print_func_args: bool = True,

@@ -535,6 +535,8 @@ from timeout_sampler import ExceptionsDict, TimeoutSampler, retry
 
 excs: dict[type[Exception], list[str]] = {ValueError: ["boom"]}
 excs_alias: ExceptionsDict = ExceptionsDict({ValueError: ["boom"]})
+excs_narrow = {ValueError: ["boom"]}
+excs_union: dict[type[ValueError] | type[KeyError], list[str]] = {ValueError: ["boom"], KeyError: ["miss"]}
 
 
 @retry(wait_timeout=1.0, sleep=0.1, print_log=False)
@@ -551,12 +553,34 @@ def greet_with_excs(name: str, sleep: int = 1) -> str:
 
 
 excs_result: str = greet_with_excs("world", sleep=2)
+
+
+@retry(wait_timeout=1.0, sleep=0.1, exceptions_dict=excs_narrow, print_log=False)
+def greet_with_excs_narrow(name: str, sleep: int = 1) -> str:
+    return f"hello {name} and {sleep}"
+
+
+narrow_result: str = greet_with_excs_narrow("world", sleep=2)
+
+
+@retry(wait_timeout=1.0, sleep=0.1, exceptions_dict=excs_union, print_log=False)
+def greet_with_excs_union(name: str, sleep: int = 1) -> str:
+    return f"hello {name} and {sleep}"
+
+
+union_result: str = greet_with_excs_union("world", sleep=2)
 sampler = TimeoutSampler(wait_timeout=1.0, sleep=0.1, func=greet, exceptions_dict=excs, print_log=False)
 sampler_alias = TimeoutSampler(wait_timeout=1.0, sleep=0.1, func=greet, exceptions_dict=excs_alias, print_log=False)
+sampler_narrow = TimeoutSampler(
+    wait_timeout=1.0, sleep=0.1, func=greet, exceptions_dict=excs_narrow, print_log=False
+)
+sampler_union = TimeoutSampler(
+    wait_timeout=1.0, sleep=0.1, func=greet, exceptions_dict=excs_union, print_log=False
+)
 """
 
 INVALID_RETRY_SOURCE = """
-from timeout_sampler import retry
+from timeout_sampler import TimeoutSampler, retry
 
 
 @retry(wait_timeout=1.0, sleep=0.1, print_log=False)
@@ -565,6 +589,9 @@ def greet(name: str, sleep: int = 1) -> str:
 
 
 result: int = greet(42, sleep=2)
+sampler_bad = TimeoutSampler(
+    wait_timeout=1.0, sleep=0.1, func=greet, exceptions_dict={int: ["boom"]}, print_log=False
+)
 """
 
 
@@ -654,6 +681,7 @@ def test_retry_mypy_disallow_untyped_decorators(tmp_path):
     assert invalid_result.returncode != 0
     assert "arg-type" in invalid_output
     assert "assignment" in invalid_output
+    assert "type-var" in invalid_output
     assert "Untyped decorator" not in invalid_output
     assert "import-untyped" not in invalid_output
 
