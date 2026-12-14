@@ -29,8 +29,8 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Build site from docs/*.md
         # Always the newest release: docs should not wait on a bump commit, and this job holds no
         # publish rights (they are on `deploy`), so the blast radius of a bad upstream upload is a
@@ -38,7 +38,7 @@ jobs:
         run: >-
           uvx pi-docsite@latest --docs-dir docs
           --tagline "Poll any function until it succeeds or times out, with fine-grained exception handling"
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: docs
 
@@ -55,4 +55,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
