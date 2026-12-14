@@ -271,6 +271,16 @@ def wait_for_ready():
 
 > **Tip:** The test suite for `timeout-sampler` itself uses `print_log=False` throughout to avoid noisy output during test runs.
 
+## Timeout Summary Line
+
+With `print_log=True`, a timeout logs one extra INFO line after the outcome line, summarizing how many times the function was called and how many of those calls raised, most frequent exception class first (at most five classes, then `, +N more`):
+
+```
+Function: my_module.check_service attempts: 58, raised: 57 (AttributeError x57)
+```
+
+The same numbers are available as the `attempts` and `exception_counts` attributes of [`TimeoutExpiredError`](api-exceptions.html). The line is omitted when `print_log=False`, when a non-retried exception ends the wait, and when no attempt was made.
+
 ## Troubleshooting
 
 **Logs appear even though I set `print_func_log=False`**

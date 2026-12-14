@@ -17,6 +17,8 @@ class TimeoutExpiredError(Exception):
         value: str,
         last_exp: Exception | None = None,
         elapsed_time: float | None = None,
+        attempts: int = 0,
+        exception_counts: Mapping[str, int] | None = None,
     ) -> None: ...
 ```
 
@@ -29,6 +31,8 @@ class TimeoutExpiredError(Exception):
 | `value` | `str` | *(required)* | Message describing the timeout context. Includes timeout duration, function info, and the last exception name/text. |
 | `last_exp` | `Exception \| None` | `None` | The last exception caught during polling, if any. `None` when the function returned without raising but never produced a truthy result. |
 | `elapsed_time` | `float \| None` | `None` | Seconds elapsed from the start of polling until the error was raised. `None` when not tracked (e.g., on a natural timeout expiry at the end of the iteration loop). |
+| `attempts` | `int` | `0` | Number of times the polled function was called. `0` when the error is built without this information. |
+| `exception_counts` | `Mapping[str, int] \| None` | `None` | Number of exceptions caught while polling, per exception class name. Copied into a plain `dict`, so later changes to the mapping you pass do not affect the error. |
 
 ## Instance Attributes
 
@@ -37,6 +41,8 @@ class TimeoutExpiredError(Exception):
 | `value` | `str` | The descriptive message passed to the constructor. |
 | `last_exp` | `Exception \| None` | Reference to the last exception raised by the polled function. Useful for inspecting the root cause of a timeout. |
 | `elapsed_time` | `float \| None` | Wall-clock seconds elapsed since polling started. Present when the timeout was triggered mid-iteration; `None` when the timeout watch expired naturally at the loop boundary. |
+| `attempts` | `int` | How many times the polled function was called. |
+| `exception_counts` | `dict[str, int]` | How many exceptions were caught while polling, per exception class name (`{}` if none). |
 
 ### Accessing `last_exp`
 
@@ -76,6 +82,32 @@ except TimeoutExpiredError as exp:
     if exp.elapsed_time is not None:
         print(f"Failed after {exp.elapsed_time:.2f} seconds")
 ```
+
+### Accessing `attempts` and `exception_counts`
+
+These show whether a timeout was a consistent failure or a one-off, without changing `str(exp)`:
+
+```python
+from timeout_sampler import TimeoutSampler, TimeoutExpiredError
+
+try:
+    for sample in TimeoutSampler(
+        wait_timeout=30,
+        sleep=1,
+        func=my_flaky_function,
+        exceptions_dict={ConnectionError: [], TimeoutError: []},
+    ):
+        if sample:
+            break
+except TimeoutExpiredError as exp:
+    print(f"{exp.attempts} attempts, raised: {exp.exception_counts}")
+    # e.g. 30 attempts, raised: {'ConnectionError': 29, 'TimeoutError': 1}
+    # A function that only returned falsy values gives: 30 attempts, raised: {}
+```
+
+> **Note:** Exceptions are counted by their short class name, so same-named classes from different modules are counted together. These are normally raised by the polled function; an exception thrown into the generator by the caller, or raised by the retry sleep, is counted as well, like `last_exp`.
+
+When `print_log=True`, a timeout also logs one INFO line with the same information, for example `Function: my_module.my_flaky_function attempts: 30, raised: 30 (ConnectionError x29, TimeoutError x1)`. At most five exception classes are listed, most frequent first, followed by `, +N more`. The line is not logged when a non-retried exception ends the wait, or when no attempt was made. `str(exp)` itself is unchanged.
 
 ## String Representation (`__str__`)
 
