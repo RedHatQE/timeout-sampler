@@ -83,13 +83,13 @@ except TimeoutExpiredError as exp:
 
 **Without `elapsed_time`:**
 
-```
+```text
 Timed Out: <value>.
 ```
 
 **With `elapsed_time`:**
 
-```
+```text
 Timed Out: <value>.
 Elapsed time: <seconds> [<H:MM:SS>]
 ```
@@ -119,7 +119,7 @@ print(str(err))
 
 When `TimeoutSampler` raises `TimeoutExpiredError`, the string representation typically looks like:
 
-```
+```text
 Timed Out: 5
 Function: my_module.check_service_health
 Last exception: ConnectionError: connection refused.

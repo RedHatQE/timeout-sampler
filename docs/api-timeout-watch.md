@@ -1,5 +1,7 @@
 # TimeoutWatch API
 
+Track remaining time against a timeout interval using the lightweight TimeoutWatch helper.
+
 ## Overview
 
 `TimeoutWatch` is a lightweight time-tracking class that records a start time on creation and computes remaining time on demand. It is used internally by [`TimeoutSampler`](api-timeout-sampler.html) and can be used independently in custom polling or orchestration workflows.
@@ -61,7 +63,7 @@ remaining_time() -> int | float
 
 Returns the number of seconds remaining in the timeout interval, calculated as:
 
-```
+```python
 max(0, start_time + timeout - current_time)
 ```
 
