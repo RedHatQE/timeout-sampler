@@ -66,7 +66,7 @@ Tests: `tests/test_timeout_sampler.py` (single file, pytest)
 **Generated output** (`docs/*.html`, `docs/index.html`, `docs/assets/`, `docs/llms.txt`, `docs/llms-full.txt`, `docs/search-index.json`) is **not in git and must not be committed**. It is gitignored, so a local build cannot dirty the tree.
 
 Rules:
-- **A PR never runs `pi-docsite` and never commits generated files.** Edit the `.md`, push, done.
+- **A PR never commits generated files.** After editing `docs/*.md` or `docs/nav.json`, run `uvx pi-docsite@latest --docs-dir docs --check` to validate Markdown and rendered HTML in memory (writes zero files), then push.
 - The site is built and deployed by `.github/workflows/docs.yml` after merge — on every push to `main` that touches `docs/**`.
 - `.github/workflows/docs-guard.yml` fails any PR whose diff contains a generated path.
 

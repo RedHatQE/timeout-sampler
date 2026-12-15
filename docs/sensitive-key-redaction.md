@@ -24,7 +24,7 @@ for sample in TimeoutSampler(
 
 The log output automatically masks the `Authorization` value:
 
-```
+```text
 Kwargs: {'headers': {'Authorization': '***', 'Content-Type': 'application/json'}}
 ```
 
@@ -66,7 +66,7 @@ for sample in TimeoutSampler(
 
 The log output redacts both the built-in key and your custom key:
 
-```
+```text
 Kwargs: {'headers': {'Authorization': '***', 'x-custom-secret': '***'}}
 ```
 
@@ -196,7 +196,7 @@ See [Controlling Log Output](controlling-logging.html) for more logging options.
 
 Redaction traverses up to **20 levels** of nesting. Data nested beyond this depth is replaced with a sentinel value instead of being logged:
 
-```
+```text
 <redacted: max depth exceeded>
 ```
 

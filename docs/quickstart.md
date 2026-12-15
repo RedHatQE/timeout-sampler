@@ -1,5 +1,7 @@
 # Getting Started with timeout-sampler
 
+Install timeout-sampler, write your first polling loop, and understand the core iteration pattern in under two minutes.
+
 ## Prerequisites
 
 - Python 3.10 or later

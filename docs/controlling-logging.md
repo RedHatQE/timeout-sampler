@@ -54,7 +54,7 @@ sampler = TimeoutSampler(
 
 Log output:
 
-```
+```text
 Waiting for 60 seconds [0:01:00], retry every 5 seconds. (Function: myapp.health.check_service Args: ('https://api.example.com',) Kwargs: {'retries': 3})
 Function: myapp.health.check_service succeeded after 5.002 [0:00:05.002000].
 ```
@@ -76,7 +76,7 @@ sampler = TimeoutSampler(
 
 Log output:
 
-```
+```text
 Waiting for 60 seconds [0:01:00], retry every 5 seconds. (Function: myapp.health.check_service)
 Function: myapp.health.check_service succeeded after 5.002 [0:00:05.002000].
 ```
@@ -100,7 +100,7 @@ sampler = TimeoutSampler(
 
 Log output:
 
-```
+```text
 Waiting for 60 seconds [0:01:00], retry every 5 seconds.
 Function: myapp.health.check_service succeeded after 5.002 [0:00:05.002000].
 ```
