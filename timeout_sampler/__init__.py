@@ -702,7 +702,7 @@ class TimeoutSampler:
                     time.sleep(self.sleep)
                     elapsed_time = None
 
-                except Exception as exp:  # noqa: BLE001
+                except Exception as exp:  # ruff: ignore[catch-exception-or-base-exception]
                     last_exp = exp
                     elapsed_time = self.wait_timeout - timeout_watch.remaining_time()
 
@@ -778,7 +778,7 @@ class TimeoutSampler:
                 try:
                     if filter_item(exp):
                         return True
-                except Exception as filter_error:  # noqa: BLE001
+                except Exception as filter_error:  # ruff: ignore[catch-exception-or-base-exception]
                     active_logger = LOGGER if logger is None else logger
                     active_logger.warning(
                         msg=(

@@ -1364,7 +1364,7 @@ class TestLoggingSupport:
     @staticmethod
     def _make_stdlib_logger(name: str) -> tuple[logging.Logger, _ListHandler]:
         # Direct instantiation is the point: getLogger() returns simple_logger's class with .success.
-        stdlib_logger = logging.Logger(name=name)  # noqa: LOG001
+        stdlib_logger = logging.Logger(name=name)  # ruff: ignore[direct-logger-instantiation]
         handler = _ListHandler()
         stdlib_logger.addHandler(hdlr=handler)
         return stdlib_logger, handler
